@@ -17,7 +17,11 @@
 #include <QSize>
 #include <QString>
 #include <QHash>
+#include <QRect>
 #include <QRectF>
+#include <QPolygon>
+#include <QColor>
+#include <QPair>
 #include <QJsonObject>
 #include "domain/speed_plan.h"
 #include "domain/analysis_snapshot.h"   // ChartLabel（导出标签竖标+OSD 5s 烧录）
@@ -31,6 +35,31 @@ class SegmentExportEngine : public QObject
     Q_OBJECT
 
 public:
+    /// 单路烧录的分析成果快照（v1.19.4 用户）：ROI 区域 + **逐帧** ROI 亮度量化。
+    /// 数据来源两路：
+    ///  · 主窗单路导出 → 启动时从 RoiModel / TimelineModel 内存快照（不等 .vla
+    ///    异步落盘，避免刚分析完就导出时烧不出来）；
+    ///  · 合成导出（runCompose 单视频段）→ 自 .vla 载入（loadComposeOverlay 填同一结构）。
+    /// 行序 = AnalysisSnapshot::lumEntries 序（矩形在前、多边形在后，与 CSV/曲线一致）；
+    /// 亮度值单位与「亮度分析」同口径（GRAY8 均值，0~255）。
+    struct RoiBurnData {
+        QVector<QRect> rects;             ///< 矩形 ROI（源视频像素坐标）
+        QVector<QPolygon> polygons;       ///< 多边形 ROI（源视频像素坐标）
+        QVector<int> rectIds;             ///< 与 rects 对齐的 roiId（空/0=未知）
+        QVector<int> polyIds;             ///< 与 polygons 对齐的 roiId
+        QVector<qint64> lumTs;            ///< 亮度共享时间轴（流内 ms）
+        QVector<QVector<qreal>> lumRows;  ///< 逐 ROI 亮度行（与 lumEntries 同序）
+        QVector<DataEntry> lumEntries;    ///< 行 → ROI 类型/ID
+
+        bool hasRoi() const { return !rects.isEmpty() || !polygons.isEmpty(); }
+        bool hasLum() const { return !lumTs.isEmpty() && !lumRows.isEmpty(); }
+        /// 矩形 / 多边形下标 → 亮度行下标（无对应行返回 -1：ROI 后加或数据过期）
+        int rowOfRect(int rectIndex) const;
+        int rowOfPolygon(int polyIndex) const;
+        /// 第 row 行在 srcMs 处的亮度值（最近邻采样）；无数据返回 NaN
+        qreal valueAt(int row, qint64 srcMs) const;
+    };
+
     struct Params {
         QString sourcePath;            ///< 源视频（只读）
         QString outputPath;            ///< 产物 MP4 路径
@@ -41,7 +70,14 @@ public:
         QImage specBase;               ///< 语谱底图（同上）
         bool burnOsd = true;           ///< 烧录信息角标（拍板 Q2：可选）
         QString caseLabel;             ///< 案件号（OSD 末段；空=不显示）
-        TimeCalibration calibration;   ///< 有效则 OSD 显示区间墙钟（北京时间口径）
+        TimeCalibration calibration;   ///< 有效则 OSD 显示区间墙钟（北京时间口径，
+                                       ///< 文案带「北京时间」前缀，见 osdTimeLabel）
+        /// 单路（run 路径）烧录：ROI 区域 + 逐帧 ROI 亮度量化。
+        /// 空 = 不烧（无 ROI 或未分析；与旧版逐位一致）。
+        RoiBurnData roi;
+        /// roi 非空时是否真的烧（v1.19.4：单路导出默认开；合成工作台回落到
+        /// 本路径时沿用其「ROI 烧录」勾选）
+        bool burnRoi = true;
 
         // ---- 多机模式（P-68 第 10 条：多机同步播放同款选段导出）----
         // lanes 非空 → 多机模式：plan 的 aMs/bMs/splits 全部墙钟域；
@@ -92,7 +128,7 @@ public:
         struct ComposeSeg {
             QString sourcePath;          ///< 单视频段源文件（多段可多源；lanes 非空时忽略）
             qint64 inMs = 0, outMs = 0;  ///< 单视频段=流内毫秒 [in,out)；多通道段=墙钟毫秒
-            double rate = 1.0;           ///< 段速率（0.25~8）
+            double rate = 1.0;           ///< 段速率（0.25~64；v1.19.4 起含 16/32/64）
             /// P1.5（2026-09-03 拍板）：多通道宫格段——非空即多机位同屏段
             /// （SyncLaneData 快照，与多机播放窗同口径；暂不支持合并轨 lane）
             QVector<SyncLaneData> lanes;
@@ -178,7 +214,8 @@ public:
 
     /// 从宫格参数派生「只导某一路」的单视频段参数（纯函数：无 UI、无 IO、不调 ffmpeg）。
     /// 产物：`segments` 只留 1 个 ComposeSeg（sourcePath=lanePath、lanes/laneCell/annos
-    /// 清空、burnRoi/burnChart=false、gridLayout=0、audioLane=-1），走 runCompose
+    /// 清空、burnRoi=true（ROI 区域 + 逐帧亮度，数据按该路 .vla 自动缺席）、
+    /// burnChart=false、gridLayout=0、audioLane=-1），走 runCompose
     /// 的单视频段分支；顶层按路下标对齐的 lanes/laneCell/laneZooms/audioLane 一并清空
     /// （避免残留悬空下标），sourcePath 同步置为 lanePath。
     /// 沿用：outputPath / outFps / canvas / burnOsd / caseLabel / calibration /
@@ -201,6 +238,22 @@ public:
     /// {视频区, 曲线区, 语谱区}（不可用面板区为空矩形）。上下布局（拍板 Q1 改判）。
     static void layoutRects(const QSize &canvas, bool hasChart, bool hasSpec,
                             QRect *videoRect, QRect *chartRect, QRect *specRect);
+
+    /// OSD 时刻文案（纯函数，v1.19.4 用户「显示的时间要标明是北京时间」）：
+    ///  · 已校时且有日期 →「北京时间 yyyy-MM-dd HH:mm:ss」；
+    ///  · 只对过钟点（日期未知）→「监控时间 h:mm:ss」（钟点串，不硬贴日期）；
+    ///  · 未校时 →「流内时间 h:mm:ss」（文件内位置，不冒充北京时）。
+    static QString osdTimeLabel(const TimeCalibration &cal, qint64 streamMs);
+
+    /// ROI 逐帧亮度读数（纯函数，与主画面游标读数同款）：
+    /// 「R1:143.08  R2:122.24  P1:98.70」——两位小数、条目序编号、空格分隔。
+    /// 无亮度数据或该时刻无值（分析未覆盖）返回空串。
+    static QString roiReadoutText(const RoiBurnData &roi, qint64 srcMs);
+
+    /// ROI 读数分段（文本 + 颜色）：导出 OSD 按段着色，每段与 ROI 框同色
+    /// （矩形 R 用 RoiModel::regionColor，多边形 P 用 polygonColor）。
+    static QVector<QPair<QString, QColor>> roiReadoutRuns(const RoiBurnData &roi,
+                                                          qint64 srcMs);
 
 signals:
     void progress(int doneFrames, int totalFrames);

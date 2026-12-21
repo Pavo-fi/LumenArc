@@ -129,7 +129,7 @@ LumenArc 是**火灾调查取证工具**。它的一切技术决策服从以下�
 
 ### 7.5 文档同步
 
-- 功能变更必须同步：MANUAL.md、README.md 快捷键表、应用内快捷键速查对话框、PDF 手册（发版时）。
+- 功能变更必须同步：docs/manual/make_manual.py（PDF 手册源）、README.md 快捷键表、应用内快捷键速查对话框；改手册后运行 `python docs/manual/build_manual.py` 重新生成 PDF（会校验嵌入字体和版本号）。
 - 架构决策（为什么这么设计）写入 PROJECT_LOG.md，代码注释只写"是什么"，不写"为什么是"。
 
 ---

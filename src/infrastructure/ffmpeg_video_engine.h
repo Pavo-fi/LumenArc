@@ -301,6 +301,7 @@ private:
     bool m_audioMaster = false;     // 有可用音轨且 rate==1.0 时音频为主时钟
     std::atomic<qint64> m_audioBytesWritten{0};
     qint64 m_audioBaseRelMs = -1;   // 首个写入样本的 PTS（相对毫秒），-1=未锚定
+    bool m_audioFastMuted = false;  // v1.19.4：≥16x 整包跳过音频中（回 1x 需重锚）
     qint64 m_audioDiscardBeforeRelMs = -1; // seek 后丢弃早于该相对 PTS 的音频
     std::atomic<bool> m_audioSinkOk{false};
     qint64 m_lastAudioProgressElapsed = 0;// 音频时钟上次前进对应的单调时钟

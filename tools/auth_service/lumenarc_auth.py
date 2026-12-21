@@ -41,6 +41,7 @@ import ssl
 import sys
 import threading
 import time
+import urllib.parse
 from email.header import Header
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -543,6 +544,161 @@ def api_admin_stats() -> dict:
             "inviters": [dict(r) for r in inv]}
 
 
+# ---------------------------------------------------------------- 看板
+def _mask_account(acc: str) -> str:
+    """邮箱只露头 3 位 + 域名（看板可能被人瞄到，不整条显示）。"""
+    if not acc:
+        return "-"
+    if "@" in acc:
+        local, dom = acc.split("@", 1)
+        return (local[:3] + "***@" + dom) if len(local) > 3 else ("***@" + dom)
+    return acc[:3] + "****" + acc[-2:] if len(acc) > 6 else acc
+
+
+def _fmt_ts(ms) -> str:
+    try:
+        return time.strftime("%m-%d %H:%M", time.localtime(int(ms) / 1000.0))
+    except Exception:
+        return "-"
+
+
+def api_admin_dashboard() -> str:
+    """账号看板（单页 HTML，无外部依赖：不引 CDN，内网/手机都能开）。"""
+    now = time.time()
+    with _lock, db() as c:
+        total = c.execute("SELECT COUNT(*) n FROM users").fetchone()["n"]
+        active = c.execute("SELECT COUNT(*) n FROM users WHERE status='active'").fetchone()["n"]
+        today = c.execute("SELECT COUNT(*) n FROM users WHERE createdAt>=?",
+                          (today_start_ms(),)).fetchone()["n"]
+        recent = c.execute("SELECT COUNT(*) n FROM users WHERE createdAt>=?",
+                           (now_ms() - 30 * 86400 * 1000,)).fetchone()["n"]
+        mail_today = c.execute("SELECT COUNT(*) n FROM mail_log WHERE ts>=?",
+                               (today_start_ms(),)).fetchone()["n"]
+        daily = c.execute(
+            "SELECT date(createdAt/1000,'unixepoch','localtime') d, COUNT(*) n "
+            "FROM users WHERE createdAt>=? GROUP BY d ORDER BY d",
+            (now_ms() - 29 * 86400 * 1000,)).fetchall()
+        users = c.execute(
+            "SELECT account,name,org,source,status,createdAt,lastSeenAt,lastVersion "
+            "FROM users ORDER BY createdAt DESC LIMIT 20").fetchall()
+        invs = c.execute("SELECT code,batchName,maxUses,uses,expiresAt FROM inviters "
+                         "ORDER BY createdAt DESC LIMIT 10").fetchall()
+        logs = c.execute("SELECT account,ip,ok,reason,ts FROM login_log "
+                         "ORDER BY ts DESC LIMIT 20").fetchall()
+
+    # 近 30 天补零，柱子按最大值归一
+    by_day = {r["d"]: r["n"] for r in daily}
+    days, seq = [], []
+    for i in range(29, -1, -1):
+        d = time.strftime("%Y-%m-%d", time.localtime(now - i * 86400))
+        days.append(d)
+        seq.append(by_day.get(d, 0))
+    peak = max(seq) if seq and max(seq) > 0 else 1
+
+    def bar_svg():
+        w, h, gap = 640, 120, 4
+        bw = (w - gap * 29) / 30.0
+        out = ['<svg viewBox="0 0 %d %d" width="100%%" height="%d" preserveAspectRatio="none">'
+               % (w, h, h)]
+        for i, v in enumerate(seq):
+            bh = 0 if v == 0 else max(3, int(v / peak * (h - 18)))
+            x = i * (bw + gap)
+            col = "#F0B429" if v else "#2A3446"
+            out.append('<rect x="%.1f" y="%d" width="%.1f" height="%d" rx="2" fill="%s"/>'
+                       % (x, h - bh, bw, bh if bh else 2, col))
+        out.append('</svg>')
+        return "".join(out)
+
+    rows = []
+    for r in users:
+        badge = ("<span class='ok'>在用</span>" if r["status"] == "active"
+                 else "<span class='off'>停用</span>")
+        rows.append(
+            "<tr><td>%s%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>"
+            % (_mask_account(r["account"]), " " + badge,
+               (r["name"] or "-") + (("／" + r["org"]) if r["org"] else ""),
+               {"email": "邮箱", "invite": "邀请码"}.get(r["source"] or "", r["source"] or "-"),
+               _fmt_ts(r["createdAt"]), _fmt_ts(r["lastSeenAt"]), r["lastVersion"] or "-"))
+
+    inv_rows = []
+    for r in invs:
+        exp = r["expiresAt"] or 0
+        state = "过期" if exp and exp < now_ms() else "有效"
+        inv_rows.append("<tr><td>%s</td><td>%s</td><td>%d / %d</td><td>%s</td><td>%s</td></tr>"
+                        % (r["code"][:6] + "…", r["batchName"] or "-",
+                           r["uses"] or 0, r["maxUses"] or 0,
+                           _fmt_ts(exp) if exp else "不过期", state))
+
+    log_rows = []
+    for r in logs:
+        st = "<span class='ok'>成功</span>" if r["ok"] else "<span class='bad'>失败</span>"
+        log_rows.append("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>"
+                        % (_mask_account(r["account"]), r["ip"] or "-", st,
+                           r["reason"] or "-", _fmt_ts(r["ts"])))
+
+    def card(label, value, sub=""):
+        return ("<div class='card'><div class='k'>%s</div><div class='v'>%s</div>"
+                "<div class='s'>%s</div></div>" % (label, value, sub))
+
+    head = ("<meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<title>追光者 LumenArc · 账号看板</title><style>"
+            "body{margin:0;background:#0F1620;color:#E8EAF0;"
+            "font-family:-apple-system,'Segoe UI','Microsoft YaHei',sans-serif}"
+            ".wrap{max-width:980px;margin:0 auto;padding:22px 16px 40px}"
+            "h1{font-size:18px;margin:0 0 2px;letter-spacing:.5px}"
+            ".sub{color:#8A93A6;font-size:12px;margin-bottom:18px}"
+            ".cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}"
+            ".card{background:#161E2B;border:1px solid #232D3D;border-radius:10px;padding:12px 14px}"
+            ".k{color:#8A93A6;font-size:12px}.v{font-size:26px;font-weight:700;margin:2px 0}"
+            ".s{color:#6F7A8E;font-size:11px}"
+            "h2{font-size:14px;margin:24px 0 8px;color:#C9D2E3}"
+            ".panel{background:#161E2B;border:1px solid #232D3D;border-radius:10px;padding:12px}"
+            "table{width:100%;border-collapse:collapse;font-size:12px}"
+            "th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #1E2836}"
+            "th{color:#8A93A6;font-weight:500}tr:last-child td{border-bottom:0}"
+            ".ok{color:#3FB950;font-size:11px}.off,.bad{color:#E5484D;font-size:11px}"
+            ".axis{display:flex;justify-content:space-between;color:#6F7A8E;font-size:10px;margin-top:4px}"
+            "a{color:#F0B429;text-decoration:none}"
+            "</style>")
+
+    body = [
+        "<div class='wrap'>",
+        "<h1>追光者 LumenArc · 账号看板</h1>",
+        "<div class='sub'>生成于 %s　服务 %s</div>"
+        % (time.strftime("%Y-%m-%d %H:%M:%S"), "在线" if True else "-"),
+        "<div class='cards'>",
+        card("总注册", total, "累计账号数"),
+        card("在用", active, "status=active"),
+        card("今日新增", today, "0 点到现在"),
+        card("近 30 天", recent, "滚动窗口"),
+        card("今日发码", mail_today, "配额 %d" % CFG["daily_email_reg"]),
+        "</div>",
+        "<h2>近 30 天注册趋势</h2>",
+        "<div class='panel'>", bar_svg(),
+        "<div class='axis'><span>%s</span><span>%s</span><span>今天</span></div></div>"
+        % (days[0][5:], days[14][5:]),
+        "<h2>最近注册（最多 20 条）</h2><div class='panel'><table>",
+        "<tr><th>账号</th><th>姓名／单位</th><th>来源</th><th>注册时间</th>"
+        "<th>最近在线</th><th>版本</th></tr>",
+        "".join(rows) or "<tr><td colspan='6'>还没有用户</td></tr>",
+        "</table></div>",
+        "<h2>邀请码（最近 10 批）</h2><div class='panel'><table>",
+        "<tr><th>批次</th><th>名称</th><th>已用／上限</th><th>到期</th><th>状态</th></tr>",
+        "".join(inv_rows) or "<tr><td colspan='5'>还没有生成过邀请码</td></tr>",
+        "</table></div>",
+        "<h2>最近登录（最多 20 条）</h2><div class='panel'><table>",
+        "<tr><th>账号</th><th>IP</th><th>结果</th><th>原因</th><th>时间</th></tr>",
+        "".join(log_rows) or "<tr><td colspan='5'>还没有登录记录</td></tr>",
+        "</table></div>",
+        "<div class='sub' style='margin-top:18px'>账号与 IP 已做掩码；需要完整清单走 "
+        "<a href='/admin/stats'>/admin/stats</a>（带 X-Admin-Key）。本页 60 秒自动刷新。</div>",
+        "</div>",
+    ]
+    return ("<!DOCTYPE html><html lang='zh-CN'><head>" + head +
+            "<meta http-equiv='refresh' content='60'></head><body>" +
+            "".join(body) + "</body></html>")
+
+
 # ---------------------------------------------------------------- HTTP
 ROUTES = {
     "/auth/send-code": ("POST", api_send_code),
@@ -583,6 +739,27 @@ class Handler(BaseHTTPRequestHandler):
             if not self._admin_ok():
                 return self._json(403, {"ok": False, "error": "forbidden"})
             return self._json(200, api_admin_stats())
+        if self.path.startswith("/admin/dashboard"):
+            # 看板给人在手机/浏览器里看，允许 ?key= 传（与 X-Admin-Key 等效）。
+            # 只用 hmac.compare_digest 比对，别让 URL 里的 key 泄漏到日志。
+            qs = {}
+            if "?" in self.path:
+                for kv in self.path.split("?", 1)[1].split("&"):
+                    if "=" in kv:
+                        k, v = kv.split("=", 1)
+                        qs[k] = urllib.parse.unquote(v)
+            key = self.headers.get("X-Admin-Key", "") or qs.get("key", "")
+            if not CFG["admin"] or not hmac.compare_digest(key, CFG["admin"]):
+                return self._json(403, {"ok": False, "error": "forbidden",
+                                        "message": "看板需要管理员 key：/admin/dashboard?key=..."})
+            raw = api_admin_dashboard().encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if self.path.startswith("/admin/logins"):
             if not self._admin_ok():
                 return self._json(403, {"ok": False, "error": "forbidden"})

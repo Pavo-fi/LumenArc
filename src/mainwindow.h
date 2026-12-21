@@ -143,8 +143,10 @@ private slots:
     /// P-98：秒级对齐结果落库接线（无对话框时也持久化，防长任务结果丢失）
     void wireTickAlignPersistence();
     /// P-68：导出面板「开始导出」执行体（底图采集 + 引擎启动）
+    /// burnRoi：烧录 ROI 区域 + 逐帧亮度（v1.19.4；单路面板恒 true，
+    /// 合成工作台回落到本路径时沿用其「ROI 烧录」勾选）
     void startSegmentExport(const speedplan::SpeedPlan &plan, bool burnOsd,
-                            const QString &outPath);
+                            const QString &outPath, bool burnRoi = true);
     void onClearRegions();
     void onClearData();
     void onExportCsv();

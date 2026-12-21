@@ -18,14 +18,17 @@
 **放置纪律**：用户文档与过程记录在根目录；方案/设计/清单一律 `docs/`；
 `build_tmp/` 禁止存放任何文档（历史重复档已于 2026-08-16 清理）。
 
-## 二、文档清单（全量，26 份）
+## 二、文档清单（全量）
+
+> 条数以本表列项为准；`docs/agent-log/` 按目录整体登记（1 索引 + 3 分档 + 1 模板）。
 
 ### T1 用户文档
 | 文档 | 用途 | 状态 |
 |---|---|---|
 | README.md | 项目主页：功能/下载/快捷键/构建 | ✅ 通用文案，无需逐版改 |
-| MANUAL.md | 操作手册（用户） | ✅ 已含 v1.5/v1.7 说明 |
-| 追光者 Lumen Arc v1.0 — 操作手册.pdf | 发版同步产物 | ⚠️ 版本号滞后（发布时重生成） |
+| docs/manual/LumenArc使用手册.pdf | 使用手册（用户，随包 PDF） | ✅ v1.19.4 起为唯一手册；`build_manual.py` 生成并校验嵌入字体/版本 |
+| docs/manual/make_manual.py + src/ | 手册源与截图 | ✅ 改内容后跑 `python docs/manual/build_manual.py` |
+| tools/manual2pdf、tools/manual2docx、MANUAL.md | 旧 Qt 手柄线/旧 Markdown 源 | ❌ v1.19.4 删除（Qt offscreen 会输出黑框；见 CHANGELOG） |
 | docs/DEVELOPER_LETTER_CN.md | 致用户信（v0.5→v1.0 总结） | ✅ 历史性文档，不再更新 |
 | docs/ANALYSIS_PRINCIPLES_CN.md | 亮度/语谱分析通俗原理 | ✅ 稳定 |
 
@@ -62,6 +65,9 @@
 |---|---|---|
 | **docs/PENDING.md** | 待办总表（唯一登记处） | ✅ 2026-08-16 重建 |
 | **docs/DOCS_MAP.md** | 本文档 | ✅ 2026-08-16 新建 |
+| **docs/agent-log/INDEX.md** | 并行派工账本：派工单 + 边界 + 状态 + 审查/验收结论（**写权：仅主执行人**） | ✅ 2026-11-12 新建（W0 空闲） |
+| docs/agent-log/lane-A/B/C.md | 各路私有工作档：改动明细 file:line / 验证证据 / 耦合未决（**写权：对应那一路**） | ✅ 待用（空闲） |
+| docs/agent-log/_TEMPLATE.md | 分档模板，每波重置照抄（**写权：仅主执行人**） | ✅ 现行 |
 
 ### T5 合规/验证
 | 文档 | 用途 | 状态 |
@@ -74,11 +80,16 @@
 - **D1 待办单一登记处**：批次记录里写"待真机/待拍板/遗留"的每一项，**必须同时登记到 PENDING.md**；PENDING 是唯一勾销处，完成时注明批次。
 - **D2 文档索引同步**：新增/删除/改名任何文档，必须同步 DOCS_MAP.md；本表"全量清单"不允许缺项。
 - **D3 方案文档状态机**：标题处标注 `草案 → 待拍板 → 已拍板 → 施工中 → 已实施/已封版`；实施完成（或放弃）当批必须改状态，禁止"方案已过期但文档不说"。
-- **D4 版本信息四处一致**（F5/Q5 延伸）：代码版本号、README、MANUAL、应用内关于对话框；.vla/case.json 格式号与 V1_ERA §1.3 对照表一致。
+- **D4 版本信息四处一致**（F5/Q5 延伸）：代码版本号、README、使用手册、应用内关于对话框；.vla/case.json 格式号与 V1_ERA §1.3 对照表一致。
 - **D5 点检清单不许留空**：RELEASE_CHECKLIST_<版本>.md 每项必须有结果；未走完的点检项禁止封版，遗留项必须转 PENDING。
 - **D6 归档纪律**：HANDOVER 只留 5 批（R2），超出整体移入 WORK_HISTORY 末尾；归档动作与表头同步；build_tmp 不存文档。
 - **D7 批次记录必含待办出口**：每批结尾"验证"段写清：已过/待真机（→PENDING）/遗留（→PENDING），不写"等反馈"这种无出口的话。
 - **D8 文档命名**：方案 `DEVELOPMENT_PLAN_<版本>_CN.md`、点检 `RELEASE_CHECKLIST_<版本>_CN.md`、设计 `*_TECH_DESIGN_CN.md`；版本号改动时必须建新文件或重命名，禁止新内容塞旧文件名。
+- **D9 并行派工账本（2026-11-12 新增）**：`docs/agent-log/` 只记**并行运行态**（谁改哪、边界、状态、
+  审查与验收结论），**不是待办台账也不是批次记录**——需求仍进 PENDING（D1），批次结论仍进
+  HANDOVER/WORK_HISTORY（R2）。写权：`INDEX.md` 与 `_TEMPLATE.md` 仅主执行人写；`lane-X.md` 仅对应那一路写，
+  禁跨档写入。子代理**不得写「已验证通过」**（构建与 `--selfcheck-shell` 只有主执行人跑），
+  构建/自检/截图证据由主执行人填在 INDEX 的波次结论里。波次结束后分档归档、INDEX 清空回空闲态。
 
 ---
 

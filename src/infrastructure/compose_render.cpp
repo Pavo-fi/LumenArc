@@ -5,6 +5,7 @@
 #include "theme.h"
 
 #include <QFileInfo>
+#include <QFontMetrics>
 #include <QPainter>
 #include <QtMath>
 #include <cmath>
@@ -18,18 +19,21 @@ ComposeOverlay loadComposeOverlay(const QString &vlaPath)
     QVector<QRect> regions;
     QVector<QPolygon> polygons;
     QVector<ChartLabel> labels;
+    QVector<int> rectIds, polyIds;
     if (!model.loadFromFile(vlaPath, &regions, nullptr, nullptr, &labels,
-                            nullptr, nullptr, &polygons))
+                            nullptr, nullptr, &polygons, nullptr, &rectIds, &polyIds))
         return ov;
     ov.loaded = true;
-    ov.rois = regions;
-    ov.polygons = polygons;
+    ov.roi.rects = regions;
+    ov.roi.polygons = polygons;
+    ov.roi.rectIds = rectIds;
+    ov.roi.polyIds = polyIds;
     ov.labels = labels;
     const AnalysisSnapshot snap = model.snapshot();
     if (snap.hasLuminance()) {
-        ov.lumTs = snap.timestamps;
-        ov.lumRows = snap.lumRows();
-        ov.hasLum = !ov.lumTs.isEmpty() && !ov.lumRows.isEmpty();
+        ov.roi.lumTs = snap.timestamps;
+        ov.roi.lumRows = snap.lumRows();
+        ov.roi.lumEntries = snap.lumEntries();
     }
     const auto it = snap.channels.constFind(AnalysisChannels::audio());
     if (it != snap.channels.constEnd() && !it->audio.volume.isEmpty()) {
@@ -39,45 +43,70 @@ ComposeOverlay loadComposeOverlay(const QString &vlaPath)
     return ov;
 }
 
-void drawRoiOverlay(QPainter &painter, const QRect &dstRect, const QSize &srcSize,
-                    const ComposeOverlay &ov)
+namespace {
+
+/// KeepAspectRatio 居中映射（ROI 框与亮度标签共用同一份公式，避免两处漂移
+/// 导致标签浮在框外）——与 drawImage(dst, img) 的等比居中同式。
+struct AspectMap {
+    double scale = 1.0;
+    QPointF off;
+    QPointF pt(const QPoint &p) const
+    {
+        return QPointF(off.x() + p.x() * scale, off.y() + p.y() * scale);
+    }
+    QRectF rect(const QRect &r) const
+    {
+        return QRectF(pt(r.topLeft()),
+                      QSizeF(r.width() * scale, r.height() * scale));
+    }
+};
+
+AspectMap aspectMap(const QRect &dstRect, const QSize &srcSize)
 {
-    if (!ov.loaded || (ov.rois.isEmpty() && ov.polygons.isEmpty())
+    AspectMap m;
+    m.scale = qMin(double(dstRect.width()) / srcSize.width(),
+                   double(dstRect.height()) / srcSize.height());
+    const QSizeF fit(srcSize.width() * m.scale, srcSize.height() * m.scale);
+    m.off = QPointF(dstRect.x() + (dstRect.width() - fit.width()) / 2.0,
+                    dstRect.y() + (dstRect.height() - fit.height()) / 2.0);
+    return m;
+}
+
+} // namespace
+
+void drawRoiOverlay(QPainter &painter, const QRect &dstRect, const QSize &srcSize,
+                    const SegmentExportEngine::RoiBurnData &roi)
+{
+    if ((roi.rects.isEmpty() && roi.polygons.isEmpty())
         || srcSize.isEmpty() || dstRect.isEmpty())
         return;
-    // KeepAspectRatio 居中映射：源像素 → 目标矩形
-    const double scale = qMin(double(dstRect.width()) / srcSize.width(),
-                              double(dstRect.height()) / srcSize.height());
-    const QSizeF fit(srcSize.width() * scale, srcSize.height() * scale);
-    const QPointF off(dstRect.x() + (dstRect.width() - fit.width()) / 2.0,
-                      dstRect.y() + (dstRect.height() - fit.height()) / 2.0);
-    auto mapPt = [&](const QPoint &pt) {
-        return QPointF(off.x() + pt.x() * scale, off.y() + pt.y() * scale);
-    };
+    const AspectMap map = aspectMap(dstRect, srcSize);
 
     painter.save();
     painter.setRenderHint(QPainter::Antialiasing);
-    const int w = qMax(2, int(2.0 * scale + 0.5));
-    QFont f = painter.font();
-    f.setPixelSize(qMax(12, 7 * w));
-    painter.setFont(f);
+    const int w = qMax(2, int(2.0 * map.scale + 0.5));
     painter.setClipRect(dstRect);
-    for (int i = 0; i < ov.rois.size(); ++i) {
-        const QRect &rc = ov.rois[i];
-        const QRectF mapped(mapPt(rc.topLeft()),
-                            QSizeF(rc.width() * scale, rc.height() * scale));
+    for (int i = 0; i < roi.rects.size(); ++i) {
+        const QRectF mapped = map.rect(roi.rects[i]);
         const QColor base = RoiModel::regionColor(i);
         // v2.5s：与屏上一致 —— 只留框，不填充、不画 R1/R2
         painter.setBrush(Qt::NoBrush);
         painter.setPen(QPen(base, w));
         painter.drawRect(mapped);
+        // v1.19.5：点状火源 ROI 常见只有 5~7 源像素，缩到 1080p 画布后剩 2~4px
+        // ——「有框但看不见」。框仍按真实范围画，另补定长十字标出中心。
+        if (mapped.width() < 10.0 || mapped.height() < 10.0) {
+            const QPointF c = mapped.center();
+            const qreal arm = qMax<qreal>(5.0, w * 2.5);
+            painter.drawLine(QPointF(c.x() - arm, c.y()), QPointF(c.x() + arm, c.y()));
+            painter.drawLine(QPointF(c.x(), c.y() - arm), QPointF(c.x(), c.y() + arm));
+        }
     }
-    for (int i = 0; i < ov.polygons.size(); ++i) {
+    for (int i = 0; i < roi.polygons.size(); ++i) {
         QPolygonF poly;
-        for (const QPoint &pt : ov.polygons[i])
-            poly << mapPt(pt);
-        // v2.6：多边形必须使用独立浅色组，与屏上/曲线一致；
-        // 此前误用 regionColor(矩形数+i)，导出图会与屏上颜色不一致。
+        for (const QPoint &pt : roi.polygons[i])
+            poly << map.pt(pt);
+        // v2.6：多边形必须使用独立浅色组，与屏上/曲线一致
         const QColor base = RoiModel::polygonColor(i);
         // v2.5s：只留框
         painter.setBrush(Qt::NoBrush);
@@ -86,6 +115,61 @@ void drawRoiOverlay(QPainter &painter, const QRect &dstRect, const QSize &srcSiz
     }
     painter.restore();
 }
+
+void drawRoiOverlayInView(QPainter &painter, const QRect &viewRect, const QRect &srcRect,
+                          int rotation, const SegmentExportEngine::RoiBurnData &roi)
+{
+    if (!roi.hasRoi() || viewRect.isEmpty() || srcRect.isEmpty())
+        return;
+    // 放大视图的显示链：crop(取景) → rotate(显示旋转) → LUT → 等比缩放居中。
+    // Qt::transformed 会把旋转后的图平移到正坐标，因此映射 = T(p) - bounds.topLeft()，
+    // 再按 KeepAspectRatio 缩放到 viewRect（与 drawMagnifierSplit 同式，保证框不偏）。
+    const QTransform T = QTransform().rotate(rotation % 360);
+    const QRectF bounds = T.mapRect(QRectF(0, 0, srcRect.width(), srcRect.height()));
+    if (bounds.width() <= 0.0 || bounds.height() <= 0.0)
+        return;
+    const double scale = qMin(double(viewRect.width()) / bounds.width(),
+                              double(viewRect.height()) / bounds.height());
+    const QPointF off(viewRect.x() + (viewRect.width() - bounds.width() * scale) / 2.0,
+                      viewRect.y() + (viewRect.height() - bounds.height() * scale) / 2.0);
+    auto mapPoint = [&](const QPoint &pInFrame) -> QPointF {
+        const QPointF p(pInFrame.x() - srcRect.x(), pInFrame.y() - srcRect.y());
+        const QPointF q = T.map(p) - bounds.topLeft();
+        return QPointF(off.x() + q.x() * scale, off.y() + q.y() * scale);
+    };
+
+    painter.save();
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setClipRect(viewRect);
+    const int w = qMax(2, int(2.0 * scale + 0.5));
+    for (int i = 0; i < roi.rects.size(); ++i) {
+        const QRect &rc = roi.rects[i];
+        QPolygonF quad;
+        quad << mapPoint(rc.topLeft()) << mapPoint(rc.topRight())
+             << mapPoint(rc.bottomRight()) << mapPoint(rc.bottomLeft());
+        painter.setBrush(Qt::NoBrush);
+        painter.setPen(QPen(RoiModel::regionColor(i), w));
+        painter.drawPolygon(quad);
+        // 极小 ROI 补十字（同左半：点状标记缩小后只剩几像素）
+        const QRectF b = quad.boundingRect();
+        if (b.width() < 10.0 || b.height() < 10.0) {
+            const QPointF c = b.center();
+            const qreal arm = qMax<qreal>(5.0, w * 2.5);
+            painter.drawLine(QPointF(c.x() - arm, c.y()), QPointF(c.x() + arm, c.y()));
+            painter.drawLine(QPointF(c.x(), c.y() - arm), QPointF(c.x(), c.y() + arm));
+        }
+    }
+    for (int i = 0; i < roi.polygons.size(); ++i) {
+        QPolygonF poly;
+        for (const QPoint &pt : roi.polygons[i])
+            poly << mapPoint(pt);
+        painter.setBrush(Qt::NoBrush);
+        painter.setPen(QPen(RoiModel::polygonColor(i), w));
+        painter.drawPolygon(poly);
+    }
+    painter.restore();
+}
+
 
 void drawChartStrip(QPainter &painter, const QRect &stripRect,
                     const ComposeOverlay &ov, qint64 cursorMs,
@@ -165,17 +249,19 @@ void drawChartStrip(QPainter &painter, const QRect &stripRect,
         }
     }
     // ---- 亮度折线（逐 ROI 行，RoiModel 同色）----
-    if (ov.hasLum) {
+    if (ov.hasLum()) {
+        const auto &lumTs = ov.roi.lumTs;
+        const auto &lumRows = ov.roi.lumRows;
         qreal maxY = 1.0;
-        for (const auto &row : ov.lumRows)
+        for (const auto &row : lumRows)
             for (qreal v : row) maxY = qMax(maxY, v);
-        const int n = ov.lumTs.size();
-        for (int r = 0; r < ov.lumRows.size(); ++r) {
-            const auto &row = ov.lumRows[r];
+        const int n = lumTs.size();
+        for (int r = 0; r < lumRows.size(); ++r) {
+            const auto &row = lumRows[r];
             QPolygonF line;
             const int stride = qMax(1, n / 1200);
             for (int i = 0; i < n; i += stride) {
-                const qint64 t = ov.lumTs[i];
+                const qint64 t = lumTs[i];
                 if (t < winStart || t > winEnd || i >= row.size())
                     continue;
                 line << QPointF(xOf(t),

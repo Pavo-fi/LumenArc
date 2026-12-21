@@ -512,9 +512,10 @@ void MainWindow::createMenus()
     QMenu *helpMenu = menuBar()->addMenu(lang("帮助(&H)", "&Help"));
     helpMenu->addSeparator();
     helpMenu->addAction(lang("使用手册", "User Manual"), []() {
-        // v1.16.0：文件名去版本号（随包手册永远最新，名不再陈旧）
+        // v1.19.4：新手册文件名（docs/manual/LumenArc使用手册.pdf，
+        // CMake POST_BUILD 会复制到 exe 同目录）
         QString path = QCoreApplication::applicationDirPath()
-                       + "/追光者 Lumen Arc — 操作手册.pdf";
+                       + "/LumenArc使用手册.pdf";
         QDesktopServices::openUrl(QUrl::fromLocalFile(path));
     });
 
@@ -718,7 +719,9 @@ void MainWindow::createToolBar()
     m_stopBtn->setEnabled(false);
 
     m_speedBtn = new QPushButton("1x", this);
-    m_speedBtn->setToolTip(lang("倍速播放 (0.25x/0.5x/1x/2x/4x/8x)", "Playback speed (0.25x/0.5x/1x/2x/4x/8x)"));
+    m_speedBtn->setToolTip(lang("倍速播放 (0.25x/0.5x/1x/2x/4x/8x/16x/32x/64x；"
+                                "16x 起音频静音)",
+                                "Playback speed (0.25x-64x; muted from 16x)"));
     m_speedBtn->setFixedSize(46, 32);
     m_speedBtn->setStyleSheet(speedBtnStyle);
     m_speedBtn->setEnabled(false);

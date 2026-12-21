@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(LumenArc VERSION 1.19.3 LANGUAGES CXX)
+project(LumenArc VERSION 1.19.4 LANGUAGES CXX)
 add_compile_definitions(APP_VERSION="${PROJECT_VERSION}")
 
 set(CMAKE_CXX_STANDARD 17)
@@ -403,12 +403,13 @@ if(WIN32)
         )
     endif()
 
-    # Copy user manual PDF (mac: 与可执行文件同目录，供 帮助→使用手册 打开)
-    # v1.16.0：文件名去版本号（手册随包永远最新）；由 MANUAL.md 经 Qt markdown 导出
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/追光者 Lumen Arc — 操作手册.pdf")
+    # Copy user manual PDF (与可执行文件同目录，供 帮助→使用手册 打开)
+    # v1.19.4：统一为 docs/manual/LumenArc使用手册.pdf；
+    # 由 docs/manual/make_manual.py 生成 HTML，build_manual.py 用 Chromium 打印并校验嵌入字体。
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/docs/manual/LumenArc使用手册.pdf")
         add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${CMAKE_CURRENT_SOURCE_DIR}/追光者 Lumen Arc — 操作手册.pdf"
+                "${CMAKE_CURRENT_SOURCE_DIR}/docs/manual/LumenArc使用手册.pdf"
                 "$<TARGET_FILE_DIR:${PROJECT_NAME}>"
             COMMENT "Copying user manual PDF..."
         )
@@ -499,6 +500,16 @@ if(APPLE)
             "$<TARGET_FILE_DIR:${PROJECT_NAME}>/../MacOS/"
         COMMENT "Copying probe_timestamps.py..."
     )
+
+    # Copy user manual PDF (mac: 与可执行文件同目录，供 帮助→使用手册 打开)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/docs/manual/LumenArc使用手册.pdf")
+        add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_CURRENT_SOURCE_DIR}/docs/manual/LumenArc使用手册.pdf"
+                "$<TARGET_FILE_DIR:${PROJECT_NAME}>/../MacOS/"
+            COMMENT "Copying user manual PDF..."
+        )
+    endif()
 
     # Copy ffmpeg (if bundled)
     set(FFMPEG_SRC "${CMAKE_CURRENT_SOURCE_DIR}/portable/ffmpeg")

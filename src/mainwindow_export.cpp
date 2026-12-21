@@ -315,7 +315,9 @@ void MainWindow::startComposeExport(SegmentExportEngine::Params pp)
             labelTimes.append(lb.timeMs);
         const speedplan::SpeedPlan plan = speedplan::planFromLabels(
             pp.segments.first().inMs, pp.segments.first().outMs, labelTimes);
-        startSegmentExport(plan, pp.burnOsd, pp.outputPath);
+        // 工作台的「ROI 烧录」勾选要跟着落到旧复合路径（v1.19.4）
+        startSegmentExport(plan, pp.burnOsd, pp.outputPath,
+                           pp.segments.first().burnRoi);
         return;
     }
     if (!m_segmentExporter) {
@@ -350,7 +352,8 @@ void MainWindow::startComposeExport(SegmentExportEngine::Params pp)
 
 /// P-68：面板「开始导出」→ 采集底图 + 引擎启动（进度回报回面板）
 void MainWindow::startSegmentExport(const speedplan::SpeedPlan &planIn,
-                                    bool burnOsd, const QString &outPath)
+                                    bool burnOsd, const QString &outPath,
+                                    bool burnRoi)
 {
     if (m_segmentExporter && m_segmentExporter->isRunning()) {
         if (m_workbench)
@@ -392,12 +395,35 @@ void MainWindow::startSegmentExport(const speedplan::SpeedPlan &planIn,
     pp.caseLabel = (m_caseManager && m_caseManager->isOpen())
                        ? m_caseManager->meta().caseNo : QString();
     pp.calibration = m_calibration;
+    pp.burnRoi = burnRoi;
+    // v1.19.4（用户）：单路导出画面烧录 ROI 区域 + 逐帧 ROI 亮度量化。
+    // 直接从内存模型快照，不读 .vla——刚分析完就点导出时 .vla 的异步落盘
+    // 可能还没完成；空数据 = 不烧（与旧版逐位一致）。
+    if (m_roiModel) {
+        pp.roi.rects = m_roiModel->regions();
+        pp.roi.polygons = m_roiModel->polygons();
+        pp.roi.rectIds = m_roiModel->roiIds();
+        pp.roi.polyIds = m_roiModel->polygonRoiIds();
+    }
+    if (m_timelineModel && snap.hasLuminance()) {
+        pp.roi.lumTs = snap.timestamps;
+        pp.roi.lumRows = snap.lumRows();
+        pp.roi.lumEntries = snap.lumEntries();
+    }
     // 图表标签入导出（曲线条竖标 + OSD 5 秒烧录，真机反馈拍板）
     if (m_chartPanel)
         pp.labels = m_chartPanel->labels();
     // 放大镜开着且有取景 → 导出画面左右同框：左原图（取景括号）+ 右放大视图
     // （右侧走放大镜显示链：旋转 + 画面调节 LUT，与屏幕逐位一致）
     fillMagnifierParams(&pp, m_magnifier, m_sessionMgr->currentVideoPath());
+    // v1.19.5：把「这一枪有没有带放大镜」明确说出来——面板没开时产物只有整屏，
+    // 别再让用户导出后才发现少了一半（用户真实反馈的困惑点）
+    if (pp.magnifierPip)
+        showOperationStatus(lang("导出含放大镜同框：左原图 + 右放大视图",
+                                 "Export includes magnifier split view"));
+    else
+        showOperationStatus(lang("导出不含放大镜（放大镜面板未打开）",
+                                 "Export without magnifier (panel closed)"));
 
     if (!m_segmentExporter) {
         m_segmentExporter = new SegmentExportEngine(this);

@@ -41,7 +41,9 @@ OUT_DIR = os.path.join(ROOT, "build_tmp", "dist")
 # 程序本体与全部运行库都在 runtime\ 里（Windows 只在 exe 同目录找 DLL，
 # 所以根目录的 exe 必须是启动器，见 launcher/main.cpp）。
 LAUNCHER = os.path.join(SRC, "launcher", "LumenArc.exe")
-MANUAL = "追光者 Lumen Arc — 操作手册.pdf"
+MANUAL = "LumenArc使用手册.pdf"
+# 旧文件名如残留在 build/Release 里，不再随包：避免用户拿到黑框旧手册。
+LEGACY_MANUALS = {"追光者 Lumen Arc — 操作手册.pdf"}
 RUNTIME_DIR = "runtime"
 
 # ---- 红线排除 ----
@@ -52,7 +54,7 @@ EXCLUDE_FILES = {
     "case.json.lock", "lightchaser.jpg",       # 锁文件；splash 图已内嵌 qrc
     "Qt6Test.dll", "Qt6Testd.dll",             # 仅测试程序需要
     "nul", "NUL",                              # cygwin 重定向事故文件（保留设备名）
-}
+} | LEGACY_MANUALS
 EXCLUDE_GLOB = ["lumenarc_*", "*.log", "*.rlog", "*.dmp",
                 "maglayout_shot*.png",         # 放大镜布局截图（开发杂项）
                 "selfcheck-*.png",             # 无头自检/走查截图（开发杂项）
@@ -103,7 +105,7 @@ REQUIRED = [
     "tls/qschannelbackend.dll",                # HTTPS(Schannel 系统 TLS，账号/反馈链路)
     "app.ico",
     "Qt6Core.dll", "Qt6Widgets.dll", "Qt6Multimedia.dll",
-    "追光者 Lumen Arc — 操作手册.pdf",          # 帮助菜单运行时查找
+    "LumenArc使用手册.pdf",                    # 帮助菜单运行时查找
 ]
 
 # ---- 可运行性校验清单（v1.18.0）：(相对路径, 参数, 输出必含串, 人话说明) ----
@@ -167,6 +169,25 @@ def verify_runnable():
             + "\n  ".join(fails))
 
 
+def verify_manual(ver):
+    """闸门：手册必须真的能读（嵌入字体 + 可提取中文 + 版本一致）。
+
+    旧管线（Qt offscreen）曾把整本手册输出成纯黑框（PDF 内没有任何字体对象），
+    存在性检查完全拦不住。这里复用 docs/manual/build_manual.py 的校验器。
+    """
+    print("verifying user manual PDF (fonts + extractable text + version)...")
+    script = os.path.join(ROOT, "docs", "manual", "build_manual.py")
+    pdf = os.path.join(SRC, MANUAL)
+    p = subprocess.run([sys.executable, script, "--check", pdf, "--version", ver],
+                       capture_output=True)
+    text = ((p.stdout or b"") + (p.stderr or b"")).decode("utf-8", "replace")
+    if p.returncode != 0:
+        sys.exit("MANUAL check failed —— 手册内容/字体不可用:\n" + text[-3000:])
+    for line in text.splitlines():
+        if line.strip():
+            print("  " + line.strip())
+
+
 def excluded(rel, is_dir):
     name = os.path.basename(rel)
     if is_dir:
@@ -197,6 +218,9 @@ def main():
     missing = [r for r in REQUIRED if not os.path.exists(os.path.join(SRC, r))]
     if missing:
         sys.exit("REQUIRED missing in build/Release:\n  " + "\n  ".join(missing))
+
+    # 手册可读性校验（v1.19.4：防再次发出“只有黑框”的 PDF）
+    verify_manual(ver)
 
     # 可运行性校验（比"存在"更强：隔离环境实跑一次）
     verify_runnable()

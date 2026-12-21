@@ -1187,11 +1187,13 @@ void MainWindow::onStop()
 }
 
 /// @brief v0.3: 启动多视频连续播放
-/// @brief 按步进调整播放速度：0.25x/0.5x/1x/2x/4x/8x
+/// @brief 按步进调整播放速度：0.25x/0.5x/1x/2x/4x/8x/16x/32x/64x
 void MainWindow::adjustSpeed(float delta)
 {
-    static const float speeds[] = {0.25f, 0.5f, 1.0f, 2.0f, 4.0f, 8.0f};
-    static const int count = 6;
+    // v1.19.4（用户）：补 16x/32x/64x（快速扫片；16x 起引擎静音）
+    static const float speeds[] = {0.25f, 0.5f, 1.0f, 2.0f, 4.0f, 8.0f,
+                                   16.0f, 32.0f, 64.0f};
+    static const int count = int(sizeof(speeds) / sizeof(speeds[0]));
 
     // Find current speed index
     int idx = 0;
@@ -1211,11 +1213,12 @@ void MainWindow::adjustSpeed(float delta)
     applySpeed(speeds[idx]);
 }
 
-/// @brief 循环切换播放倍速：0.25x/0.5x/1x/2x/4x/8x，到达最高速后回到最低速
+/// @brief 循环切换播放倍速：0.25x…8x/16x/32x/64x，到达最高速后回到最低速
 void MainWindow::cycleSpeed()
 {
-    static const float speeds[] = {0.25f, 0.5f, 1.0f, 2.0f, 4.0f, 8.0f};
-    static const int count = 6;
+    static const float speeds[] = {0.25f, 0.5f, 1.0f, 2.0f, 4.0f, 8.0f,
+                                   16.0f, 32.0f, 64.0f};
+    static const int count = int(sizeof(speeds) / sizeof(speeds[0]));
 
     // Find current speed index
     int idx = 0;
@@ -1246,7 +1249,10 @@ void MainWindow::applySpeed(float speed)
     m_speedBtn->setText(speedText);
     m_videoEngine->setRate(m_playbackSettings->speed());
     QString speedStatus = QString(lang("倍速 %1", "Speed %1")).arg(speedText);
-    if (qAbs(m_playbackSettings->speed() - 1.0f) > 0.01f && !m_videoEngine->supportsRateAudio())
+    // v1.19.4：16x 起引擎静音（音频被压缩到 1/16 以下只剩噪声，且白烧重采样）
+    const float sp = m_playbackSettings->speed();
+    if (qAbs(sp - 1.0f) > 0.01f
+        && (sp >= 15.5f || !m_videoEngine->supportsRateAudio()))
         speedStatus += lang("（音频已静音）", " (audio muted)");
     showOperationStatus(speedStatus);
 }
@@ -1843,6 +1849,15 @@ void MainWindow::onDurationChanged(qint64 durationMs)
         m_hwAdapterLabel->setText(lang("软解", "SW decode"));
     else
         m_hwAdapterLabel->setText(adapter);
+
+    // v1.19.5：上次放大镜是开着的 → 视频就绪后自动恢复。
+    // （此前只在用户手动点开时才有；启动/换视频后忘了开，导出就会「少一半画面」）
+    // 自检态不自动开（避免干扰走查与写入用户偏好）
+    const bool selfCheckRun = QCoreApplication::arguments().contains(
+        QStringLiteral("--selfcheck-shell"));
+    if (!selfCheckRun && durationMs > 0 && !m_magnifier && !m_magnifierClosing
+        && QSettings().value(QStringLiteral("ui/magnifierOpen"), false).toBool())
+        createMagnifier();
 }
 
 void MainWindow::onPositionChanged(qint64 timeMs)

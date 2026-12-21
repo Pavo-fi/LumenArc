@@ -428,6 +428,26 @@ void FfmpegVideoEngine::processAudioPacket(AVPacket *pkt)
     if (!m_adec)
         return;
 
+    // v1.19.4（用户补 16x/32x/64x）：16x 以上静音——音频时长被压到 1/16 以下
+    // 只剩噪声，且解码/重采样白烧 CPU（扫描不需要听）。rate≠1 本就不走音频主
+    // 时钟（paceUntil 仅在 1x 用音频），整包跳过不影响画面节拍；回 1x 后由系统
+    // 时钟兜底、后续包正常续写并重新锚定。
+    if (m_rate.load() >= 15.5f) {
+        // 关键：清掉上一音频包位置，否则回到 1x 时首包会被当成「DVR 空档」，
+        // 按 skew 补最多 10s 静音（声音整体滞后）——快进本身不是空档。
+        m_audioNextPtsRelMs = -1;
+        m_audioFastMuted = true;
+        return;
+    }
+    if (m_audioFastMuted) {
+        // 快进退出（v1.19.4）：音频时钟基准重锚。否则回到 1x 后 audioClock 仍停在
+        // 快进起点，audioMaster 判据长期 delay>250 → 永久回落系统时钟（听感可用，
+        // 但音画基准丢一截）。置 -1 让首个写入样本重新锚定。
+        m_audioBaseRelMs = -1;
+        m_audioNextPtsRelMs = -1;
+        m_audioFastMuted = false;
+    }
+
     // scrub 拖拽：片段音频——目标变更且节流窗口已过则重置 sink 布防新片段，
     // 只写目标后 ~100ms 音频，拖拽时听到与光标对齐的声音
     const bool scrubbing = m_scrubMode.load();
@@ -884,6 +904,9 @@ bool FfmpegVideoEngine::scrubChaseMainFrame()
 {
     if (!m_fmt || !m_vdec)
         return false;
+    // v1.19.4：拖拽追逐直接用主管线解码器，绕过 processVideoPacket 的
+    // skip_frame 设置——先 16x+ 再拖拽时必须恢复全帧解码（否则只有关键帧）
+    m_vdec->skip_frame = AVDISCARD_DEFAULT;
     if (!m_monotonic.isValid())
         m_monotonic.start();
 
@@ -1843,6 +1866,12 @@ void FfmpegVideoEngine::scrubRedirectDemuxer(qint64 timeMs)
         avcodec_flush_buffers(m_scDec);
     if (m_adec)
         avcodec_flush_buffers(m_adec);
+    // v1.19.4：16x+ 的「只解关键帧」不随 flush 复位。seek/拖拽是精确定位，
+    // 必须恢复全帧解码——否则先 64x 再拖时间轴，预览只剩下零星关键帧
+    //（DVR 长 GOP 下就是「拖了没画面」）。
+    m_vdec->skip_frame = AVDISCARD_DEFAULT;
+    if (m_scDec)
+        m_scDec->skip_frame = AVDISCARD_DEFAULT;
     if (qEnvironmentVariableIsSet("LUMEN_DIAG_TIMING")) {
         audioDiag(QStringLiteral("  flushes took %1ms")
                   .arg(m_monotonic.elapsed() - m_lastReseekWallMs));
@@ -2030,8 +2059,13 @@ void FfmpegVideoEngine::evictCache(qint64 centerMs)
 
 void FfmpegVideoEngine::processVideoPacket(AVPacket *pkt)
 {
-    // 高倍速（>=4x）：只解码参考帧，降低解码压力（非参考帧丢弃不断链）
-    m_vdec->skip_frame = (m_rate.load() >= 4.0f) ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+    // 高倍速解码策略（v1.19.4 起）：≥4x 丢非参考帧（降解码压力、不断链）。
+    // 曾试过 ≥16x 只解关键帧（AVDISCARD_NONKEY），实测 1080p/10s GOP 素材
+    // 16x 只剩 ~1.7 帧/秒（真机反馈「严重卡顿」）——关键帧间隔就是最小出帧
+    // 间隔，长 GOP 下等于冻结。高速靠「解码+按时钟丢帧」与 seek 追赶，
+    // 不能靠只解关键帧。
+    m_vdec->skip_frame = (m_rate.load() >= 4.0f) ? AVDISCARD_NONREF
+                                                 : AVDISCARD_DEFAULT;
 
     // 送包；EAGAIN 说明解码器内部队列满，先排干再重试
     while (!m_quit.load()) {

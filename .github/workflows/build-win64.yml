@@ -54,6 +54,15 @@ jobs:
         with:
           python-version: '3.12'
 
+      # 手册从源重新生成：HTML → Chromium 打印 PDF → 校验嵌入字体与中文可读
+      # （v1.19.4 整改：旧 Qt offscreen 管线把整本输出成黑框；发布包不再直接信任
+      #  入库的 PDF，每次构建都现场生成并验证，pack_release.py 再验一次）
+      - name: Build user manual PDF
+        run: |
+          python -m pip install --quiet -r docs/manual/requirements.txt
+          python docs/manual/build_manual.py
+        shell: bash
+
       # ★★ 必须在 Configure CMake 之前 ★★
       - name: Download FFmpeg SDK (LGPL shared)
         run: |

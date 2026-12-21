@@ -107,8 +107,8 @@ Release 包已内置 Python 和 ffmpeg，无需手动安装。
 
 完整操作手册见：
 
-- **PDF 版**：`追光者 Lumen Arc v1.0 — 操作手册.pdf`（程序内通过 `帮助 → 使用手册` 打开）
-- **Markdown 版**：[MANUAL.md](MANUAL.md)
+- **PDF 版**：[docs/manual/LumenArc使用手册.pdf](docs/manual/LumenArc使用手册.pdf)（程序内通过 `帮助 → 使用手册` 打开）
+- **源文件**：[docs/manual/make_manual.py](docs/manual/make_manual.py)；改完内容后运行 `python docs/manual/build_manual.py` 重新生成并校验 PDF（需要 Chrome/Edge/Chromium + Pillow + PyMuPDF）
 
 ---
 
@@ -130,11 +130,15 @@ Release 包已内置 Python 和 ffmpeg，无需手动安装。
 | `Esc` | 关闭放大镜 / 退出当前模式 |
 | `Delete` | 删除选中的 ROI / 辅助线 |
 | `右键` | 删除鼠标下的 ROI / 辅助线 |
-| `Ctrl+O` | 打开视频文件 |
-| `Ctrl+W` | 关闭案件（仅案件模式，v1.3） |
-| `Ctrl+S` | 保存分析结果 |
-| `Ctrl+Shift+C` | 复制 ROI |
-| `Ctrl+Shift+V` | 粘贴 ROI |
+| `Ctrl+O` | 打开视频文件（案件模式下同时入案） |
+| `Ctrl+Shift+O` | 临时查看视频（不入案） |
+| `Ctrl+M` | 打开素材转码拼接（整备） |
+| `Ctrl+W` | 关闭案件（仅案件模式） |
+| `Ctrl+S` | 保存案件 |
+| `Ctrl+Shift+S` | 保存分析结果 |
+| `Ctrl+L` | 加载分析结果 |
+| `Ctrl+K` | 命令 / 跳转 |
+| `F11` | 副屏全屏（上次屏幕） |
 
 ---
 

@@ -272,24 +272,32 @@ void InspectorPanel::updateSourceNameElide()
 {
     if (!m_name || m_sourceNameFull.isEmpty())
         return;
-    // v1.19.3（用户第三次反馈：过长的视频名称显示不全）：不再省略，改成**换行显示**。
-    // 关键是把标签最大宽钉死成面板可用宽——上一版只开 wordWrap 不管用，因为面板在
-    // 滚动区里，QLabel 会按未换行的 sizeHint 把父容器撑宽，再被裁掉。
-    // 最多 3 行（再长就挂 tooltip），行高按字体实测，避免撑坏下面各行的间距。
+    // v1.19.4（用户三次反馈「名称不全」）：真正的坑在这里——QLabel 的 wordWrap
+    // 只在**空格/中日韩字**处断行，而监控文件名是一整串没有空格的
+    // `068_029 H1C2J029_001_2026-11-14-14-47-00_...`，除了第一个空格之外
+    // 整串都算一个"长单词"，Qt 不会在单词内部折断，于是超出部分被裁掉。
+    // 修法：显示串里在分隔符（_ - . / 空格）后面插入零宽空格（U+200B），
+    // 让每段都成为可断点；tooltip 与复制出去的原名仍是干净的原串。
+    QString visual;
+    visual.reserve(m_sourceNameFull.size() + 24);
+    for (const QChar c : m_sourceNameFull) {
+        visual.append(c);
+        if (c == QLatin1Char('_') || c == QLatin1Char('-') || c == QLatin1Char('.')
+            || c == QLatin1Char('/') || c == QLatin1Char(' ') || c == QLatin1Char('\\'))
+            visual.append(QChar(0x200B));
+    }
     const int avail = qMax(80, this->width() - 24);
     m_name->setWordWrap(true);
     m_name->setMaximumWidth(avail);
-    const QFontMetrics fm(m_name->font());
-    m_name->setMaximumHeight(fm.lineSpacing() * 3 + 6);
-    if (m_name->text() != m_sourceNameFull)
-        m_name->setText(m_sourceNameFull);
+    m_name->setMaximumHeight(QWIDGETSIZE_MAX);
+    if (m_name->text() != visual)
+        m_name->setText(visual);
 }
 void InspectorPanel::setSource(const QString &name, int w, int h, double fps, qint64 durationMs)
 {
-    // v1.19.3（用户两次反馈「素材名称显示不全」）：名称单行、按控件实测宽度做中间
-    // 省略（头尾都看得见），完整串挂 tooltip，控件宽变时在 eventFilter 里重算。
-    // 上一版 setWordWrap 不管用：面板在滚动区里，QLabel 的 sizeHint 会把它撑成
-    // 一条长行再被裁掉，根本不会换行。
+    // v1.19.4（用户连报三次「素材名称显示不全」）：名称换行整条显示——
+    // 关键是把标签最大宽钉成面板可用宽（随 resize 重算）。前两版只开 wordWrap
+    // 不管用：面板在滚动区里，QLabel 按未换行的 sizeHint 把父容器撑宽再被裁掉。
     m_sourceNameFull = name.isEmpty()
         ? lang(QStringLiteral("未打开"), QStringLiteral("None")) : name;
     setRowText(m_name, m_sourceNameFull, Theme::TextPrimary);

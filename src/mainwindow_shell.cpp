@@ -25,6 +25,7 @@
 #include "camtilewidget.h"
 #include "multicamview.h"
 #include "infrastructure/segment_export_engine.h"
+#include "infrastructure/compose_render.h"
 #include "infrastructure/tool_paths.h"
 #include "segmentexportdialog.h"
 #include "playbackadjustpanel.h"
@@ -58,6 +59,9 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QElapsedTimer>
+#include <QMutex>
+#include <QPainter>
 #include <QTextStream>
 #include <QProcess>
 #include <QTemporaryDir>
@@ -1840,6 +1844,60 @@ int MainWindow::runShellSelfCheck()
                   .arg(tCross));
     }
 
+    // 4c7. 检视器「名称」必须整条折行可见（用户连报三次；QLabel 不在长单词内断行）
+    {
+        ui::InspectorPanel probe;
+        probe.resize(220, 900);
+        probe.setSource(QStringLiteral(
+            "068_029 H1C2J029_001_2026-11-14-14-47-00_2026-11-14-14-52-00.mp4"),
+                        2560, 1440, 25.0, 298000);
+        probe.show();
+        QCoreApplication::processEvents();
+        const int one = probe.sourceNameLineSpacingForTest();
+        const int h = probe.sourceNameHeightForTest();
+        check(one > 0 && h >= one * 3,
+              QStringLiteral("检视器：长名称折行（单行 %1px，实际 %2px，应 ≥3 行）")
+                  .arg(one).arg(h));
+        probe.hide();
+    }
+    // 4c8. 播放倍速补 16x/32x/64x（v1.19.4 用户：快速扫片；64x 后循环回 0.25x）
+    {
+        const float before = m_playbackSettings->speed();
+        applySpeed(1.0f);
+        for (int i = 0; i < 6; ++i)
+            cycleSpeed();   // 2x 4x 8x 16x 32x 64x
+        pump();
+        const QString at64 = m_speedBtn ? m_speedBtn->text() : QString();
+        check(at64 == QStringLiteral("64x"),
+              QStringLiteral("播放倍速可到 64x（当前按钮 %1）").arg(at64));
+        cycleSpeed();       // 64x → 0.25x（最高速回最低速）
+        pump();
+        const QString wrapped = m_speedBtn ? m_speedBtn->text() : QString();
+        check(wrapped == QStringLiteral("0.25x"),
+              QStringLiteral("64x 之后循环回 0.25x（当前 %1）").arg(wrapped));
+        applySpeed(before > 0.0f ? before : 1.0f);
+    }
+    // 4c9. 导出倍率档也要有 16/32/64（v1.19.4 用户：导出视频选项缺这三档）
+    {
+        const auto rates = speedplan::allowedRates();
+        check(rates.contains(16.0) && rates.contains(32.0) && rates.contains(64.0),
+              QStringLiteral("导出倍率档含 16x/32x/64x"));
+        speedplan::SpeedPlan p64;
+        p64.aMs = 0;
+        p64.bMs = 60000;
+        p64.splits = {30000};
+        p64.rates = {16.0, 64.0};
+        p64.normalize();
+        check(p64.rates == QVector<double>({16.0, 64.0}),
+              QStringLiteral("16x/64x 不被收编回 8x（导出方案原样保留）"));
+        check(SegmentExportEngine::atempoChain(64.0).size() == 6,
+              QStringLiteral("64x 音频 atempo 链 = 6 级（2×2×2×2×2×2，越界分解）"));
+        const QString chain64 = SegmentExportEngine::buildAudioFilterChainRanges(
+            {64.0}, {qMakePair<qint64, qint64>(0, 60000)}, QStringLiteral("1:a"));
+        check(chain64.count(QStringLiteral("atempo=2.0")) == 6,
+              QStringLiteral("64x 导出音频滤镜链含 6 级 atempo（实际 %1 级）")
+                  .arg(chain64.count(QStringLiteral("atempo=2.0"))));
+    }
     // 4c6. 案件菜单「保存案件」= Ctrl+S（2026-11-15 用户拍板；分析结果退到 Ctrl+Shift+S）
     {
         check(m_saveCaseAction != nullptr,
@@ -3180,6 +3238,8 @@ int MainWindow::runShellSelfCheck()
                       && one.segments.first().sourcePath == QStringLiteral("C:/a.mp4")
                       && one.outputPath == gp.outputPath,
                   QStringLiteral("单路派生：一个单视频段 / lanes 清空 / 输出路径沿用"));
+            check(one.segments.first().burnRoi,
+                  QStringLiteral("单路派生：ROI 烧录默认打开（区域 + 逐帧亮度）"));
             // P1：选段与该路完全无交集（各机位开机时间不同很常见）时，必须
             // 明确不派生，而不是静默回落成「导整支录像」或把墙钟当流内值。
             SegmentExportEngine::Params gp2 = gp;
@@ -3676,6 +3736,363 @@ int MainWindow::runShellSelfCheck()
                           QStringLiteral("导出成片底部没有覆盖条色条（调色板像素 %1%）")
                               .arg(int(paletteRatio * 100)));
                 }
+            }
+        }
+    }
+
+    // ---- 可选：单路导出冒烟（同 LUMENARC_EXPORT_SMOKE 开关）----
+    // v1.19.4（用户）：单路产物必须带 ①ROI 区域 ②逐帧 ROI 亮度标签
+    // ③标明「北京时间」的时刻角标。用「灰底 + 白色矩形」测试片 + 内存 ROI
+    // 快照真跑一次单路导出（run 路径），抽帧验版式；OSD 文案用纯函数直验。
+    if (qEnvironmentVariableIsSet("LUMENARC_EXPORT_SMOKE")) {
+        const QString ffmpeg = ToolPaths::findFfmpegPath();
+        QTemporaryDir smDir;
+        bool ok = smDir.isValid() && !ffmpeg.isEmpty();
+        const QString src = QDir(smDir.path()).filePath(QStringLiteral("single.mp4"));
+        if (ok) {
+            QProcess gen;
+            gen.start(ffmpeg, {QStringLiteral("-y"), QStringLiteral("-v"),
+                               QStringLiteral("error"),
+                               QStringLiteral("-f"), QStringLiteral("lavfi"),
+                               QStringLiteral("-i"),
+                               QStringLiteral("color=c=0x202020:s=640x360:rate=10:d=4"),
+                               QStringLiteral("-vf"),
+                               QStringLiteral("drawbox=x=100:y=120:w=200:h=120:"
+                                              "color=white:t=fill"),
+                               QStringLiteral("-c:v"), QStringLiteral("libx264"),
+                               QStringLiteral("-pix_fmt"), QStringLiteral("yuv420p"),
+                               src});
+            ok = gen.waitForFinished(60000) && gen.exitCode() == 0;
+        }
+        check(ok, QStringLiteral("单路冒烟：测试片已生成"));
+
+        // ③ 北京时间文案（纯函数直验，不依赖 OCR）
+        {
+            TimeCalibration cal;
+            cal.source = TimeCalibration::Source::Manual;
+            cal.offsetMs = 1789000000000LL;
+            cal.dateKnown = true;
+            cal.calibratedAtMs = 1;
+            const QString bj = SegmentExportEngine::osdTimeLabel(cal, 0);
+            const QString raw = SegmentExportEngine::osdTimeLabel(TimeCalibration(), 5000);
+            check(bj.startsWith(QStringLiteral("北京时间 ")) && bj.size() >= 20,
+                  QStringLiteral("单路冒烟：校时后 OSD 标明北京时间（%1）").arg(bj));
+            check(raw == QStringLiteral("流内时间 00:00:05"),
+                  QStringLiteral("单路冒烟：未校时 OSD 标流内时间（%1）").arg(raw));
+        }
+
+        const QString out = QDir(smDir.path()).filePath(QStringLiteral("single_out.mp4"));
+        if (ok) {
+            SegmentExportEngine::Params pp;
+            pp.sourcePath = src;
+            pp.outputPath = out;
+            pp.canvas = QSize(1280, 720);
+            pp.outFps = 10.0;
+            pp.plan.aMs = 0;
+            pp.plan.bMs = 3000;
+            pp.plan.rates = {1.0};
+            pp.plan.normalize();
+            pp.burnOsd = true;
+            pp.calibration.source = TimeCalibration::Source::Manual;
+            pp.calibration.offsetMs = 1789000000000LL;
+            pp.calibration.dateKnown = true;
+            pp.calibration.calibratedAtMs = 1;
+            // 与主窗 startSegmentExport 同一种填充：内存快照（不经 .vla）
+            pp.roi.rects = {QRect(100, 120, 200, 120)};
+            pp.roi.rectIds = {1};
+            pp.roi.lumTs = {0, 500, 1000, 1500, 2000, 2500};
+            pp.roi.lumRows = {QVector<qreal>{120.5, 121.0, 122.5, 123.0, 124.5, 125.0}};
+            DataEntry entry;
+            entry.type = DataEntry::Rect;
+            entry.roiId = 1;
+            pp.roi.lumEntries = {entry};
+
+            SegmentExportEngine eng;
+            bool finished = false, exportOk = false;
+            QString exportMsg;
+            connect(&eng, &SegmentExportEngine::finished, this,
+                    [&finished, &exportOk, &exportMsg](bool o, const QString &m) {
+                        finished = true;
+                        exportOk = o;
+                        exportMsg = m;
+                    });
+            eng.start(pp);
+            for (int i = 0; i < 240 && !finished; ++i)
+                wait(250);
+            check(finished && exportOk,
+                  QStringLiteral("单路冒烟：真实导出成功 %1").arg(exportMsg.right(80)));
+
+            if (finished && exportOk && QFileInfo::exists(out)) {
+                const QString png = QDir(smDir.path())
+                    .filePath(QStringLiteral("single.png"));
+                QProcess grab;
+                grab.start(ffmpeg, {QStringLiteral("-y"), QStringLiteral("-v"),
+                                    QStringLiteral("error"),
+                                    QStringLiteral("-ss"), QStringLiteral("1.0"),
+                                    QStringLiteral("-i"), out,
+                                    QStringLiteral("-frames:v"), QStringLiteral("1"),
+                                    png});
+                const bool got = grab.waitForFinished(60000) && grab.exitCode() == 0;
+                QImage frame;
+                if (got)
+                    frame.load(png);
+                check(!frame.isNull(), QStringLiteral("单路冒烟：抽帧成功"));
+                if (!frame.isNull()) {
+                    frame.save(QDir(QCoreApplication::applicationDirPath())
+                                   .filePath(QStringLiteral(
+                                       "selfcheck-export-single.png")));
+                    frame = frame.convertToFormat(QImage::Format_RGB32);
+                    // ROI 映射（与引擎同式：画布等比居中）
+                    QRect vr, cr, sr;
+                    SegmentExportEngine::layoutRects(pp.canvas, false, false,
+                                                     &vr, &cr, &sr);
+                    const double sc = qMin(double(vr.width()) / 640.0,
+                                           double(vr.height()) / 360.0);
+                    const double ox = vr.x() + (vr.width() - 640 * sc) / 2.0;
+                    const double oy = vr.y() + (vr.height() - 360 * sc) / 2.0;
+                    const QRect mapR(int(ox + 100 * sc), int(oy + 120 * sc),
+                                     int(200 * sc), int(120 * sc));
+                    auto nearColor = [](const QColor &a, const QColor &b, int tol) {
+                        return qAbs(a.red() - b.red()) <= tol
+                               && qAbs(a.green() - b.green()) <= tol
+                               && qAbs(a.blue() - b.blue()) <= tol;
+                    };
+                    // ① ROI 框描边（0 号 ROI 色）
+                    const QColor roiCol = RoiModel::regionColor(0);
+                    int borderHits = 0;
+                    for (int x = mapR.left(); x <= mapR.right(); ++x)
+                        for (int y : {mapR.top(), mapR.top() + 1,
+                                      mapR.bottom() - 1, mapR.bottom()})
+                            if (y >= 0 && y < frame.height()
+                                && nearColor(frame.pixelColor(x, y), roiCol, 40))
+                                ++borderHits;
+                    check(borderHits > 80,
+                          QStringLiteral("单路冒烟：成片有 ROI 框（描边像素 %1）")
+                              .arg(borderHits));
+                    // ② 逐帧亮度读数：与主画面游标读数同款（R1:122.50，两位小数）
+                    const QString readout =
+                        SegmentExportEngine::roiReadoutText(pp.roi, 1000);
+                    check(readout == QStringLiteral("R1:122.50"),
+                          QStringLiteral("单路冒烟：逐帧亮度读数与主画面同款（%1）")
+                              .arg(readout));
+                    // ②b 读数分段着色：R 用矩形调色板、P 用多边形调色板（与框同色）
+                    {
+                        const auto oneRun =
+                            SegmentExportEngine::roiReadoutRuns(pp.roi, 1000);
+                        check(oneRun.size() == 1
+                                  && oneRun.first().first == QStringLiteral("R1:122.50")
+                                  && oneRun.first().second == RoiModel::regionColor(0),
+                              QStringLiteral("单路冒烟：R1 读数与 ROI 框同色"));
+                        SegmentExportEngine::RoiBurnData multi;
+                        multi.lumTs = {0, 1000};
+                        multi.lumRows = {QVector<qreal>{11.0, 11.5},
+                                         QVector<qreal>{22.0, 22.5},
+                                         QVector<qreal>{33.0, 33.5}};
+                        DataEntry r1;
+                        r1.type = DataEntry::Rect;
+                        r1.roiId = 1;
+                        DataEntry r2 = r1;
+                        r2.roiId = 2;
+                        DataEntry p1;
+                        p1.type = DataEntry::Polygon;
+                        p1.roiId = 3;
+                        multi.lumEntries = {r1, r2, p1};
+                        const auto multiRuns =
+                            SegmentExportEngine::roiReadoutRuns(multi, 1000);
+                        check(multiRuns.size() == 3
+                                  && multiRuns[0].second == RoiModel::regionColor(0)
+                                  && multiRuns[1].second == RoiModel::regionColor(1)
+                                  && multiRuns[2].second == RoiModel::polygonColor(0)
+                                  && multiRuns[2].first.startsWith(QStringLiteral("P1:")),
+                              QStringLiteral("单路冒烟：多 ROI 读数按 R/P 调色板着色"));
+                    }
+                    // ③ 放大视图 ROI 映射（v1.19.4 用户：放大镜里没有 ROI）
+                    {
+                        auto countNear = [&](const QImage &img) {
+                            int n = 0;
+                            for (int y = 0; y < img.height(); ++y)
+                                for (int x = 0; x < img.width(); ++x)
+                                    if (nearColor(img.pixelColor(x, y), roiCol, 40))
+                                        ++n;
+                            return n;
+                        };
+                        // 取景框 = ROI 本身 → 框应贴满放大视图四边（无旋转）
+                        QImage probe(400, 200, QImage::Format_ARGB32);
+                        probe.fill(Qt::black);
+                        {
+                            QPainter pt(&probe);
+                            drawRoiOverlayInView(pt, QRect(0, 0, 400, 200),
+                                                 QRect(100, 120, 200, 120), 0, pp.roi);
+                        }
+                        const int on0 = countNear(probe);
+                        check(on0 > 200 && on0 < 4000,
+                              QStringLiteral("单路冒烟：放大视图画了 ROI 框（像素 %1）")
+                                  .arg(on0));
+                        // 旋转 90° 仍应画出（不能整体跑出视图）
+                        QImage probe90(400, 200, QImage::Format_ARGB32);
+                        probe90.fill(Qt::black);
+                        {
+                            QPainter pt(&probe90);
+                            drawRoiOverlayInView(pt, QRect(0, 0, 400, 200),
+                                                 QRect(100, 120, 200, 120), 90, pp.roi);
+                        }
+                        const int on90 = countNear(probe90);
+                        check(on90 > 200,
+                              QStringLiteral("单路冒烟：放大视图旋转后 ROI 仍在（像素 %1）")
+                                  .arg(on90));
+                    }
+                }
+            }
+
+            // 放大镜同框：左原图 + 右放大，两半都要画 ROI
+            // （v1.19.4 用户反馈「导出的放大镜里没有 ROI」）
+            {
+                SegmentExportEngine::Params mp = pp;
+                const QString out2 = QDir(smDir.path())
+                    .filePath(QStringLiteral("single_mag.mp4"));
+                mp.outputPath = out2;
+                mp.magnifierPip = true;
+                mp.magnifierSrcRect = QRect(80, 100, 240, 160);   // 包住 ROI
+                mp.magnifierZoom = 2.0;
+                mp.magnifierRotation = 0;
+                mp.magnifierSourcePath = src;
+                SegmentExportEngine eng2;
+                bool fin = false, ok2 = false;
+                QString msg2;
+                connect(&eng2, &SegmentExportEngine::finished, this,
+                        [&fin, &ok2, &msg2](bool o, const QString &m) {
+                            fin = true;
+                            ok2 = o;
+                            msg2 = m;
+                        });
+                eng2.start(mp);
+                for (int i = 0; i < 240 && !fin; ++i)
+                    wait(250);
+                check(fin && ok2,
+                      QStringLiteral("放大镜冒烟：导出成功 %1").arg(msg2.right(80)));
+                if (fin && ok2 && QFileInfo::exists(out2)) {
+                    const QString png2 = QDir(smDir.path())
+                        .filePath(QStringLiteral("single_mag.png"));
+                    QProcess grab2;
+                    grab2.start(ffmpeg, {QStringLiteral("-y"), QStringLiteral("-v"),
+                                         QStringLiteral("error"),
+                                         QStringLiteral("-ss"), QStringLiteral("1.0"),
+                                         QStringLiteral("-i"), out2,
+                                         QStringLiteral("-frames:v"), QStringLiteral("1"),
+                                         png2});
+                    QImage frame2;
+                    if (grab2.waitForFinished(60000) && grab2.exitCode() == 0)
+                        frame2.load(png2);
+                    check(!frame2.isNull(), QStringLiteral("放大镜冒烟：抽帧成功"));
+                    if (!frame2.isNull()) {
+                        frame2.save(QDir(QCoreApplication::applicationDirPath())
+                                        .filePath(QStringLiteral(
+                                            "selfcheck-export-single-mag.png")));
+                        frame2 = frame2.convertToFormat(QImage::Format_RGB32);
+                        const QColor rc = RoiModel::regionColor(0);
+                        int leftHits = 0, rightHits = 0;
+                        for (int y = 0; y < frame2.height(); ++y)
+                            for (int x = 0; x < frame2.width(); ++x) {
+                                const QColor c = frame2.pixelColor(x, y);
+                                if (qAbs(c.red() - rc.red()) > 40
+                                    || qAbs(c.green() - rc.green()) > 40
+                                    || qAbs(c.blue() - rc.blue()) > 40)
+                                    continue;
+                                if (x < frame2.width() / 2)
+                                    ++leftHits;
+                                else
+                                    ++rightHits;
+                            }
+                        check(leftHits > 100 && rightHits > 100,
+                              QStringLiteral("放大镜冒烟：左右两半都有 ROI 框"
+                                             "（左 %1 / 右 %2 像素）")
+                                  .arg(leftHits).arg(rightHits));
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- 可选：高倍速播放冒烟（同 LUMENARC_EXPORT_SMOKE 开关）----
+    // v1.19.4（用户补 16x/32x/64x）：不只看档位显示，要让引擎真的跑一遍。
+    // 用 1080p / 10s GOP 的测试片（贴近 DVR 实况）分别播 16x/32x/64x：
+    // 记录出帧节奏（最大帧间隔 = 卡顿度）与位置推进（实际倍速）。
+    if (qEnvironmentVariableIsSet("LUMENARC_EXPORT_SMOKE")) {
+        const QString ffmpeg = ToolPaths::findFfmpegPath();
+        QTemporaryDir playDir;
+        const QString clip = QDir(playDir.path()).filePath(QStringLiteral("fast.mp4"));
+        bool genOk = playDir.isValid() && !ffmpeg.isEmpty();
+        if (genOk) {
+            QProcess gen;
+            gen.start(ffmpeg, {QStringLiteral("-y"), QStringLiteral("-v"),
+                               QStringLiteral("error"),
+                               QStringLiteral("-f"), QStringLiteral("lavfi"),
+                               QStringLiteral("-i"),
+                               QStringLiteral("testsrc2=s=1920x1080:rate=25:d=180"),
+                               QStringLiteral("-g"), QStringLiteral("250"),
+                               QStringLiteral("-c:v"), QStringLiteral("libx264"),
+                               QStringLiteral("-preset"), QStringLiteral("ultrafast"),
+                               QStringLiteral("-b:v"), QStringLiteral("3M"),
+                               QStringLiteral("-pix_fmt"), QStringLiteral("yuv420p"),
+                               clip});
+            genOk = gen.waitForFinished(180000) && gen.exitCode() == 0;
+        }
+        check(genOk, QStringLiteral("高倍速冒烟：1080p 测试片已生成（GOP 250）"));
+
+        if (genOk) {
+            for (float rate : {16.0f, 32.0f, 64.0f}) {
+                FfmpegVideoEngine eng;
+                eng.load(clip);
+                for (int i = 0; i < 60 && eng.duration() <= 0; ++i)
+                    wait(100);
+                const qint64 dur = eng.duration();
+                if (dur <= 0) {
+                    check(false, QStringLiteral("高倍速冒烟：%1x 时长未就绪")
+                                     .arg(int(rate)));
+                    continue;
+                }
+                QVector<qint64> frameAt;
+                QMutex frameMtx;
+                QElapsedTimer wall;
+                wall.start();
+                // DirectConnection：在引擎线程记录真实出帧时刻（经事件队列会引入
+                // 几十 ms 抖动，量不准卡顿）；同时 ack（真实播放由视频控件 ack，
+                // 不回 ack 会被「未消费丢帧」保护挡掉，量出来只剩 1~2 帧）
+                auto conn = connect(&eng, &IVideoEngine::frameReady, this,
+                                    [&frameAt, &frameMtx, &wall, &eng](const QImage &) {
+                                        {
+                                            QMutexLocker lock(&frameMtx);
+                                            frameAt.append(wall.elapsed());
+                                        }
+                                        eng.ackFrame();
+                                    },
+                                    Qt::DirectConnection);
+                eng.seek(0);
+                eng.setRate(rate);
+                eng.play();
+                while (wall.elapsed() < 2000)
+                    wait(20);
+                const qint64 pos = eng.position();
+                eng.stop();
+                disconnect(conn);
+                // 出帧间隔（跳过首帧，首帧前无参照）
+                qint64 maxGap = 0;
+                for (int i = 1; i < frameAt.size(); ++i)
+                    maxGap = qMax(maxGap, frameAt[i] - frameAt[i - 1]);
+                const double actualX = double(pos) / 2000.0;   // 2s 墙钟推进的源秒数/秒
+                std::fprintf(stderr,
+                             "RATE %g: frames=%d maxGap=%lldms pos=%lld/%lld actual=%gx\n",
+                             double(rate), int(frameAt.size()),
+                             static_cast<long long>(maxGap),
+                             static_cast<long long>(pos),
+                             static_cast<long long>(dur), actualX);
+                check(frameAt.size() >= 30 && maxGap < 600,
+                      QStringLiteral("%1x 播放：2s 出帧 %2 次、最大间隔 %3ms（无长卡顿）")
+                          .arg(int(rate)).arg(frameAt.size()).arg(maxGap));
+                check(actualX >= double(rate) / 2.0,
+                      QStringLiteral("%1x 播放：实际约 %2x（要求 ≥%3x）")
+                          .arg(int(rate)).arg(actualX, 0, 'f', 1)
+                          .arg(int(rate) / 2));
             }
         }
     }

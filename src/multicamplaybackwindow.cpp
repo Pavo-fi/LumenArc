@@ -52,8 +52,11 @@
 #include "infrastructure/ivideo_engine.h"
 
 namespace {
-constexpr float kRates[] = {0.25f, 0.5f, 1.0f, 2.0f, 4.0f, 8.0f};
-constexpr int kRateCount = 6;
+// v1.19.4（用户）：播放倍速补 16x / 32x / 64x（快速扫片用；16x 起引擎只解
+// 关键帧并静音，见 FfmpegVideoEngine）
+constexpr float kRates[] = {0.25f, 0.5f, 1.0f, 2.0f, 4.0f, 8.0f,
+                            16.0f, 32.0f, 64.0f};
+constexpr int kRateCount = int(sizeof(kRates) / sizeof(kRates[0]));
 } // namespace
 
 MultiCamPlaybackWindow::MultiCamPlaybackWindow(QWidget *parent)
@@ -497,8 +500,9 @@ void MultiCamPlaybackWindow::buildPlayPage()
     bar->addWidget(backBtn);
 
     m_rateBtn = new QPushButton(QStringLiteral("1x"), this);
-    m_rateBtn->setToolTip(lang("倍速播放 (0.25x/0.5x/1x/2x/4x/8x)",
-                               "Playback speed (0.25x/0.5x/1x/2x/4x/8x)"));
+    m_rateBtn->setToolTip(lang("倍速播放 (0.25x/0.5x/1x/2x/4x/8x/16x/32x/64x；"
+                               "16x 起音频静音)",
+                               "Playback speed (0.25x-64x; muted from 16x)"));
     connect(m_rateBtn, &QPushButton::clicked, this,
             &MultiCamPlaybackWindow::onCycleRate);
     bar->addWidget(m_rateBtn);
@@ -2084,6 +2088,13 @@ void MultiCamPlaybackWindow::startClipExport(const speedplan::SpeedPlan &planIn,
     pp.outFps = fps;
     pp.burnOsd = burnOsd;
     pp.caseLabel = m_case ? m_case->meta().caseNo : QString();
+    // v1.19.4（用户）：单路产物要带 ROI 区域 + 逐帧亮度 → 先按路灌 .vla 路径
+    // （宫格段不读这张表；makeSingleLaneParams 派生时整体沿用）
+    for (const auto &l : pp.lanes)
+        if (!l.path.isEmpty())
+            pp.vlaPathByPath.insert(
+                l.path, m_case ? m_case->vlaPathFor(l.path)
+                               : l.path + QStringLiteral(".vla"));
     // 逐瓦片放大镜快照入导出（真机反馈：导出画面应包含放大镜画面）——
     // 导出时刻各瓦片的缩放/取景中心随参数冻结入格，格内右下 PIP 呈现
     // v2.7：导出宫格与播放窗格同序（所见即所得；此前导出忽略窗位映射）

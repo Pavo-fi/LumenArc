@@ -17,6 +17,7 @@
 #include "app/report_docx_builder.h"
 #include "reportpreflightdialog.h"
 #include "sitemapeditordialog.h"
+#include <QCoreApplication>
 #include <QProgressDialog>
 #include <QFutureWatcher>
 #include <QtConcurrent/QtConcurrent>
@@ -110,6 +111,16 @@
 
 /// 构建时间戳（2026-08-13）：标题栏常驻，杜绝“用户在跑旧构建”无法辨识
 
+namespace {
+/// v1.19.5：自检（--selfcheck-shell）会反复开关放大镜，不能把用户的
+/// 「放大镜是否开着」偏好写坏——自检态一律不落 QSettings。
+bool magnifierPrefPersistable()
+{
+    return !QCoreApplication::arguments().contains(
+        QStringLiteral("--selfcheck-shell"));
+}
+} // namespace
+
 /// @brief 创建放大镜：设置视频尺寸/区域模型/同步截图叠加
 void MainWindow::createMagnifier()
 {
@@ -117,6 +128,9 @@ void MainWindow::createMagnifier()
         return;
 
     m_magnifier = new MagnifierWidget(this);
+    // v1.19.5：记住「放大镜开着」——换视频/重启后自动恢复，导出不再莫名少了放大镜
+    if (magnifierPrefPersistable())
+        QSettings().setValue(QStringLiteral("ui/magnifierOpen"), true);
 
     int vw = m_videoEngine ? m_videoEngine->videoWidth() : 1920;
     int vh = m_videoEngine ? m_videoEngine->videoHeight() : 1080;
@@ -305,6 +319,9 @@ void MainWindow::finalizeRemoveMagnifier()
 
     m_videoWidget->overlay()->setMagnifierRect(QRect(), 0.0);   // 标识框随放大镜关闭消失
     m_magnifier->clearSnapshotOverlay();
+    // v1.19.5：用户主动关掉 → 记住关闭，换视频/重启不再自动弹开
+    if (magnifierPrefPersistable())
+        QSettings().setValue(QStringLiteral("ui/magnifierOpen"), false);
     // 立即摘出分割条（deleteLater 要等事件循环才重排，右侧会留半行空白）
     m_magnifier->setParent(nullptr);
     m_magnifier->close();

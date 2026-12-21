@@ -1964,7 +1964,7 @@ void ComposeWorkbenchWindow::onBlockEdit(int idx) {
     auto *inEdit = new QLineEdit(formatMs(seg.inMs), &dlg);
     auto *outEdit = new QLineEdit(formatMs(seg.outMs), &dlg);
     auto *rateSpin = new QDoubleSpinBox(&dlg);
-    rateSpin->setRange(0.25, 8.0);
+    rateSpin->setRange(0.25, 64.0);   // v1.19.4：与导出档同档（含 16/32/64）
     rateSpin->setSingleStep(0.25);
     rateSpin->setValue(seg.rate);
     lay->addRow(seg.isLanes() ? QStringLiteral("入点（墙钟）") : QStringLiteral("入点（流内）"),

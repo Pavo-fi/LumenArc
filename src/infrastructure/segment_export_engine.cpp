@@ -12,6 +12,7 @@ extern "C" {
 #include <QDateTime>
 #include <QFile>
 #include <QFileInfo>
+#include <QFontMetrics>
 #include <QPainter>
 #include <QProcess>
 #include <QThread>
@@ -19,6 +20,7 @@ extern "C" {
 #include <QJsonDocument>
 #include <QCryptographicHash>
 #include <QDir>
+#include <cmath>
 
 
 
@@ -29,6 +31,7 @@ extern "C" {
 #include "infrastructure/tool_paths.h"
 #include "compose_render.h"
 #include "theme.h"
+#include "domain/roi_model.h"   // ROI 调色板（读数分段与框同色）
 #include "displayadjust.h"   // applyDisplayLut：放大镜显示链 LUT（纯数据+QImage，无 Widgets）
 
 namespace {
@@ -188,6 +191,110 @@ QStringList h264QualityArgsFast(const QString &enc)
                 QStringLiteral("-crf"), QStringLiteral("18")};
     return {QStringLiteral("-b:v"), QStringLiteral("8M")};
 }
+}
+
+/// OSD 时刻文案（v1.19.4 用户「显示的时间要标明是北京时间」）：见头文件说明。
+QString SegmentExportEngine::osdTimeLabel(const TimeCalibration &cal, qint64 streamMs)
+{
+    auto hhmmss = [](qint64 ms) {
+        ms = qMax<qint64>(0, ms);
+        return QStringLiteral("%1:%2:%3")
+            .arg(ms / 3600000, 2, 10, QLatin1Char('0'))
+            .arg(ms / 60000 % 60, 2, 10, QLatin1Char('0'))
+            .arg(ms / 1000 % 60, 2, 10, QLatin1Char('0'));
+    };
+    if (cal.isValid()) {
+        if (cal.dateKnown)
+            return QStringLiteral("北京时间 ")
+                + QDateTime::fromMSecsSinceEpoch(cal.beijingMsOf(streamMs))
+                      .toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+        return QStringLiteral("监控时间 ") + hhmmss(cal.wallMsOf(streamMs));
+    }
+    return QStringLiteral("流内时间 ") + hhmmss(streamMs);
+}
+
+/// OSD 行自适应字号（v1.19.4：读数追加多个 ROI 后行会变长，22px 放不下就往
+/// 下缩到 16px，保证不被裁字；单路与合成单路共用）
+static QFont fitOsdFont(const QFont &base, const QString &text, int maxW)
+{
+    QFont f = base;
+    f.setBold(true);
+    int px = 22;
+    f.setPixelSize(px);
+    while (px > 16 && QFontMetrics(f).horizontalAdvance(text) > maxW)
+        f.setPixelSize(--px);
+    return f;
+}
+
+/// OSD 整行分段着色（v1.19.5 用户：ROI 读数每段要跟画面上的 ROI 框同色）。
+/// runs 里已含分隔符与案件号段；底板/自适应字号沿用旧版式（整行宽度不变）。
+static void drawOsdRuns(QPainter &painter, const QRect &osdRect,
+                        const QVector<QPair<QString, QColor>> &runs)
+{
+    if (runs.isEmpty())
+        return;
+    QString joined;
+    for (const auto &r : runs)
+        joined += r.first;
+    painter.setFont(fitOsdFont(painter.font(), joined, osdRect.width() - 12));
+    const QFontMetrics fm(painter.font());
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(QColor(0, 0, 0, 140));
+    painter.drawRoundedRect(osdRect.adjusted(-6, -2, 6, 2), 6, 6);
+    int x = osdRect.left();
+    for (const auto &r : runs) {
+        const int w = fm.horizontalAdvance(r.first);
+        painter.setPen(r.second);
+        painter.drawText(QRect(x, osdRect.top(), w + 2, osdRect.height()),
+                         Qt::AlignVCenter | Qt::AlignLeft, r.first);
+        x += w;
+    }
+}
+
+QString SegmentExportEngine::roiReadoutText(const RoiBurnData &roi, qint64 srcMs)
+{
+    QStringList parts;
+    for (const auto &run : roiReadoutRuns(roi, srcMs))
+        parts << run.first;
+    return parts.join(QStringLiteral("  "));
+}
+
+QVector<QPair<QString, QColor>> SegmentExportEngine::roiReadoutRuns(
+    const RoiBurnData &roi, qint64 srcMs)
+{
+    QVector<QPair<QString, QColor>> runs;
+    if (!roi.hasLum())
+        return runs;
+    // 与主画面游标读数（ChartPanel::updateCursorPosition 的 R1:xx.xx）同款：
+    // 两位小数、按亮度条目序编号、空格分隔；该时刻无值（分析未覆盖）的行跳过，
+    // 但编号仍按行序推进，避免后面的 ROI 串号。
+    // 颜色：与 ROI 框同一张调色板（矩形 regionColor / 多边形 polygonColor），
+    // 用户一眼能把读数和画面上的框对上（v1.19.5 用户要求）。
+    int rectLabel = 0, polyLabel = 0;
+    for (int r = 0; r < roi.lumRows.size(); ++r) {
+        const bool isPoly = r < roi.lumEntries.size()
+                            && roi.lumEntries[r].type == DataEntry::Polygon;
+        const QString tag = isPoly ? QStringLiteral("P%1").arg(++polyLabel)
+                                   : QStringLiteral("R%1").arg(++rectLabel);
+        const qreal v = roi.valueAt(r, srcMs);
+        if (std::isnan(double(v)))
+            continue;
+        // 颜色索引按 roiId 对回几何列表（画面框的顺序），条目序与几何序不一致
+        // 时也不会串色；没有 id 时退回编号序
+        const int entryId = (r < roi.lumEntries.size()) ? roi.lumEntries[r].roiId : -1;
+        int colorIndex = isPoly ? polyLabel - 1 : rectLabel - 1;
+        if (entryId > 0) {
+            const int idx = isPoly ? roi.polyIds.indexOf(entryId)
+                                   : roi.rectIds.indexOf(entryId);
+            if (idx >= 0)
+                colorIndex = idx;
+        }
+        const QColor color = isPoly ? RoiModel::polygonColor(colorIndex)
+                                    : RoiModel::regionColor(colorIndex);
+        runs.append(qMakePair(QStringLiteral("%1:%2").arg(tag).arg(double(v), 0, 'f', 2),
+                              color));
+    }
+    return runs;
 }
 
 SegmentExportEngine::SegmentExportEngine(QObject *parent)
@@ -351,11 +458,13 @@ static void drawPipImage(QPainter &painter, const QRect &cell,
 /// 逐位一致，仅缩放比例不同）；恒等（旋转 0 + 空表）时与旧版产物逐位相同。
 /// @param lut 放大镜显示链 LUT（256 字节；空/长度不符 = 恒等）
 /// @param leftRect 出参：左半实际显示矩形（ROI/标注按它映射；可空）
+/// @param roi 非空 → 右半放大视图也画 ROI（v1.19.4 用户：放大镜里没有 ROI）
 /// @return false = 无有效取景或画面区过窄 → 调用方回落满幅居中
 static bool drawMagnifierSplit(QPainter &painter, const QRect &videoRect,
                                const QImage &frame, const QRect &srcRectIn,
                                int rotation, qreal zoom, const QByteArray &lut,
-                               QRect *leftRect = nullptr)
+                               QRect *leftRect = nullptr,
+                               const SegmentExportEngine::RoiBurnData *roi = nullptr)
 {
     if (frame.isNull() || videoRect.width() < 240 || videoRect.height() <= 0)
         return false;
@@ -393,9 +502,13 @@ static bool drawMagnifierSplit(QPainter &painter, const QRect &videoRect,
     crop = applyDisplayLut(crop, lut.size() == 256 ? lut : QByteArray());
     const QImage scaledR = crop.scaled(rightHalf.size(), Qt::KeepAspectRatio,
                                       Qt::SmoothTransformation);
-    painter.drawImage(rightHalf.x() + (rightHalf.width() - scaledR.width()) / 2,
-                      rightHalf.y() + (rightHalf.height() - scaledR.height()) / 2,
-                      scaledR);
+    const int rx = rightHalf.x() + (rightHalf.width() - scaledR.width()) / 2;
+    const int ry = rightHalf.y() + (rightHalf.height() - scaledR.height()) / 2;
+    painter.drawImage(rx, ry, scaledR);
+    // v1.19.4（用户）：放大视图里也要有 ROI（按取景框 + 显示旋转映射，裁到视图内）
+    if (roi && roi->hasRoi())
+        drawRoiOverlayInView(painter, QRect(rx, ry, scaledR.width(), scaledR.height()),
+                             src, rotation, *roi);
     return true;
 }
 
@@ -455,7 +568,7 @@ void SegmentExportEngine::start(const Params &p)
             return;
         }
         for (const auto &s : p.segments) {
-            if (s.inMs < 0 || s.outMs <= s.inMs || s.rate < 0.24 || s.rate > 8.01) {
+            if (s.inMs < 0 || s.outMs <= s.inMs || s.rate < 0.24 || s.rate > 64.01) {
                 emit finished(false, QLatin1String(kErrPrefix)
                                  + QStringLiteral("片段参数非法（区间/速率）"));
                 return;
@@ -754,12 +867,26 @@ void SegmentExportEngine::run()
             // v1.15.3 拍板：放大镜导出 = 主界面同款左右 50% 并列——
             // 左半边原图（源区域金色四角括号标记），右半边放大视图
             // （v1.18.x：右半走放大镜显示链——旋转+画面调节 LUT，与屏幕逐位一致）。
-            if (!(p.magnifierPip
-                  && drawMagnifierSplit(painter, videoRect, curFrame, p.magnifierSrcRect,
-                                        p.magnifierRotation, p.magnifierZoom,
-                                        p.magnifierLut))) {
-                painter.drawImage(vx, vy, scaled);
+            QRect videoDisp(vx, vy, scaled.width(), scaled.height());
+            bool magDrawn = false;
+            if (p.magnifierPip) {
+                QRect leftRect;
+                magDrawn = drawMagnifierSplit(painter, videoRect, curFrame,
+                                              p.magnifierSrcRect, p.magnifierRotation,
+                                              p.magnifierZoom, p.magnifierLut, &leftRect,
+                                              (p.burnRoi && p.roi.hasRoi())
+                                                  ? &p.roi : nullptr);
+                if (magDrawn)
+                    videoDisp = leftRect;   // ROI/标注按左半实际显示区映射
             }
+            if (!magDrawn)
+                painter.drawImage(vx, vy, scaled);
+
+            // v1.19.4（用户）：单路导出画面带 ROI 区域；亮度数值走底部读数行
+            // （与主画面游标读数同款，见 osd 拼接处）。放大镜右半已由
+            // drawMagnifierSplit 一并绘制。
+            if (p.burnRoi && p.roi.hasRoi())
+                drawRoiOverlay(painter, videoDisp, curFrame.size(), p.roi);
 
             const double outMs = double(k) * 1000.0 / p.outFps;
             // 光标对齐图表区坐标（原误按画布全宽算，右端溢出 pad 错位；
@@ -802,22 +929,30 @@ void SegmentExportEngine::run()
             }
             if (p.burnOsd) {
                 const double rate = p.plan.rateAtOutputMs(outMs);
-                QString timeStr;
-                if (p.calibration.isValid()) {
-                    const qint64 wall = p.calibration.beijingMsOf(qint64(target));
-                    timeStr = QDateTime::fromMSecsSinceEpoch(wall).toString(
-                                  QStringLiteral("yyyy-MM-dd HH:mm:ss"));
-                } else {
-                    const qint64 t = qint64(target);
-                    timeStr = QStringLiteral("%1:%2:%3")
-                                  .arg(t / 3600000, 2, 10, QLatin1Char('0'))
-                                  .arg(t / 60000 % 60, 2, 10, QLatin1Char('0'))
-                                  .arg(t / 1000 % 60, 2, 10, QLatin1Char('0'));
+                // v1.19.4（用户）：时刻文案必须标明口径（北京时间/监控时间/流内时间）
+                const QString timeStr = osdTimeLabel(p.calibration, qint64(target));
+                // v1.19.5（用户）：ROI 读数分段着色——每段与画面上的 ROI 框同色
+                QVector<QPair<QString, QColor>> osdRuns;
+                osdRuns.append(qMakePair(QStringLiteral("%1x · %2")
+                                             .arg(rate, 0, 'g', 3).arg(timeStr),
+                                         QColor(Theme::Accent)));
+                if (p.burnRoi && p.roi.hasLum()) {
+                    const auto roiRuns = roiReadoutRuns(p.roi, qint64(target));
+                    if (!roiRuns.isEmpty()) {
+                        osdRuns.append(qMakePair(QStringLiteral(" · "),
+                                                 QColor(Theme::Accent)));
+                        for (int i = 0; i < roiRuns.size(); ++i) {
+                            if (i > 0)
+                                osdRuns.append(qMakePair(QStringLiteral("  "),
+                                                         QColor(Theme::Accent)));
+                            osdRuns.append(roiRuns[i]);
+                        }
+                    }
                 }
-                QString osd = QStringLiteral("%1x · %2")
-                                  .arg(rate, 0, 'g', 3).arg(timeStr);
                 if (!p.caseLabel.isEmpty())
-                    osd += QStringLiteral(" · 案件 %1").arg(p.caseLabel);
+                    osdRuns.append(qMakePair(QStringLiteral(" · 案件 %1")
+                                                 .arg(p.caseLabel),
+                                             QColor(Theme::Accent)));
                 // 标签 OSD：播到标签时刻起烧录其内容，显示 5 秒后隐去
                 // （多标签重叠取最新一个）
                 const ChartLabel *activeLb = nullptr;
@@ -828,17 +963,9 @@ void SegmentExportEngine::run()
                     if (outMs >= lo && outMs < lo + 5000.0)
                         activeLb = &lb;
                 }
-                QFont f = painter.font();
-                f.setPixelSize(22);
-                f.setBold(true);
-                painter.setFont(f);
                 const QRect osdRect(videoRect.left() + 12, videoRect.bottom() - 40,
                                     videoRect.width() - 24, 32);
-                painter.setPen(Qt::NoPen);
-                painter.setBrush(QColor(0, 0, 0, 140));
-                painter.drawRoundedRect(osdRect.adjusted(-6, -2, 6, 2), 6, 6);
-                painter.setPen(QColor(Theme::Accent));
-                painter.drawText(osdRect, Qt::AlignVCenter | Qt::AlignLeft, osd);
+                drawOsdRuns(painter, osdRect, osdRuns);
                 // 标签 OSD 行（主行上方，标签色；显示 5 秒隐去）
                 if (activeLb) {
                     const QRect lbRect(videoRect.left() + 12,
@@ -1051,6 +1178,99 @@ int SegmentExportEngine::gridCellIndex(int lane, const QVector<int> &laneCell,
 }
 
 // ---------------------------------------------------------------------------
+// 单路烧录数据：ROI → 亮度行映射（v1.19.4 用户：逐帧 ROI 亮度量化）
+// ---------------------------------------------------------------------------
+
+int SegmentExportEngine::RoiBurnData::rowOfRect(int rectIndex) const
+{
+    if (rectIndex < 0 || rectIndex >= rects.size())
+        return -1;
+    if (!lumEntries.isEmpty()) {
+        // 新格式（条目带 roiId）行序不再等于 ROI 序：分析后删过 ROI 时若按序
+        // 回退，会把别的框的亮度贴到这个框上（图表此时是「无数据」）——只认 id，
+        // 匹配不上就是这一路没数据。
+        int maxId = 0;
+        for (const DataEntry &e : lumEntries)
+            maxId = qMax(maxId, e.roiId);
+        if (maxId > 0) {
+            const int id = rectIds.value(rectIndex, -1);
+            if (id > 0)
+                for (int r = 0; r < lumEntries.size(); ++r)
+                    if (lumEntries[r].type == DataEntry::Rect
+                        && lumEntries[r].roiId == id)
+                        return r;
+            return -1;
+        }
+        // 旧 .vla 条目无 roiId：矩形在前、多边形在后，按序取第 N 条矩形
+        int seen = 0;
+        for (int r = 0; r < lumEntries.size(); ++r)
+            if (lumEntries[r].type == DataEntry::Rect && seen++ == rectIndex)
+                return r;
+        return -1;
+    }
+    return rectIndex < lumRows.size() ? rectIndex : -1;
+}
+
+int SegmentExportEngine::RoiBurnData::rowOfPolygon(int polyIndex) const
+{
+    if (polyIndex < 0 || polyIndex >= polygons.size())
+        return -1;
+    if (!lumEntries.isEmpty()) {
+        int maxId = 0;
+        for (const DataEntry &e : lumEntries)
+            maxId = qMax(maxId, e.roiId);
+        if (maxId > 0) {
+            const int id = polyIds.value(polyIndex, -1);
+            if (id > 0)
+                for (int r = 0; r < lumEntries.size(); ++r)
+                    if (lumEntries[r].type == DataEntry::Polygon
+                        && lumEntries[r].roiId == id)
+                        return r;
+            return -1;
+        }
+        int seen = 0;
+        for (int r = 0; r < lumEntries.size(); ++r)
+            if (lumEntries[r].type == DataEntry::Polygon && seen++ == polyIndex)
+                return r;
+        return -1;
+    }
+    // 无条目信息：亮度行按「矩形段 + 多边形段」铺开
+    const int row = rects.size() + polyIndex;
+    return row < lumRows.size() ? row : -1;
+}
+
+qreal SegmentExportEngine::RoiBurnData::valueAt(int row, qint64 srcMs) const
+{
+    if (row < 0 || row >= lumRows.size() || lumTs.isEmpty())
+        return qQNaN();
+    const auto &values = lumRows[row];
+    if (values.isEmpty())
+        return qQNaN();
+    // 分析没覆盖到该时刻（局部重分析/数据短于导出区间）→ 返回 NaN，
+    // 不拿首/末帧的值冒充「逐帧亮度」
+    const qint64 step = (lumTs.size() >= 2)
+        ? qMax<qint64>(qint64(1),
+                       (lumTs.last() - lumTs.first()) / (lumTs.size() - 1))
+        : qint64(1000);
+    if (srcMs < lumTs.first() - step / 2 || srcMs > lumTs.last() + step / 2)
+        return qQNaN();
+    // 最近邻：亮度逐帧（间隔=源帧时距），导出目标落在两帧之间时取更近的一帧
+    auto it = std::lower_bound(lumTs.begin(), lumTs.end(), srcMs);
+    int idx = int(it - lumTs.begin());
+    if (idx >= lumTs.size()) {
+        idx = lumTs.size() - 1;
+    } else if (idx > 0) {
+        const qint64 dPrev = srcMs - lumTs[idx - 1];
+        const qint64 dNext = lumTs[idx] - srcMs;
+        if (dPrev <= dNext)
+            --idx;
+    }
+    if (idx >= values.size())
+        return qQNaN();
+    return values[idx];
+}
+
+// ---------------------------------------------------------------------------
 // 单路派生（v1.18.x，用户拍板「导出里要能只导某一路视频」）
 // 纯函数：只做参数换算，不解码、不探文件、不起 ffmpeg。
 // ---------------------------------------------------------------------------
@@ -1152,7 +1372,7 @@ SegmentExportEngine::Params SegmentExportEngine::makeSingleLaneParams(
 
     // ---- ③ 速率：单段只能一个倍速 → 取 plan 首段速率（NaN/越界回落 1.0）----
     double rate = gridParams.plan.rates.isEmpty() ? 1.0 : gridParams.plan.rates.first();
-    if (!(rate >= 0.25 && rate <= 8.0))
+    if (!(rate >= 0.25 && rate <= 64.0))
         rate = 1.0;
 
     // ---- ④ 组段：单视频段（lanes 空＝引擎的单路分支）----
@@ -1164,8 +1384,10 @@ SegmentExportEngine::Params SegmentExportEngine::makeSingleLaneParams(
     seg.lanes.clear();        // 空 lanes = 单视频段
     seg.laneCell.clear();     // 窗位映射只对宫格段有意义
     seg.annos.clear();        // 宫格标注轨不沿用（时刻/坐标是按合成画面配的）
-    seg.burnRoi = false;
-    seg.burnChart = false;    // 曲线/ROI 数据按宫格合成配的，单路不烧
+    // v1.19.4（用户）：单路产物必须带 ROI 区域 + 逐帧 ROI 亮度——数据按该路
+    // 自己的 .vla 载入（无 ROI/无亮度自动缺席，只导原画面）
+    seg.burnRoi = true;
+    seg.burnChart = false;    // 曲线条按宫格合成配的，单路不烧（亮度已逐帧标注）
     seg.audioLane = -1;       // 主听路只对宫格段有意义；单视频段音频取自身源
     seg.gridLayout = 0;
     seg.displayName.clear();  // 空＝自动（单视频段 OSD 不用它）
@@ -1417,8 +1639,26 @@ void SegmentExportEngine::runMultiCam()
                     painter.drawText(chip, Qt::AlignCenter, speedTxt);
                 }
                 // 底部：时刻 + 案号（倍速已在左上角，这里不再重复）
-                QString osd = QDateTime::fromMSecsSinceEpoch(qint64(wall))
-                                  .toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+                // v1.19.4（用户）：时刻标明口径。先判轴本体是否带日期（plan 起点
+                // 是否为 2000 年后的 epoch）：带日期才谈得上「北京时间/墙钟」；
+                // 纯临时路（tempOffset 相对轴）只报相对秒数，绝不打印 1970 日期。
+                const bool axisHasDate = p.plan.aMs > 946684800000LL;
+                bool beijingAxis = false;
+                for (const auto &l : p.lanes)
+                    if (l.calibrated && l.cal.isValid() && l.cal.dateKnown) {
+                        beijingAxis = true;
+                        break;
+                    }
+                QString osd;
+                if (axisHasDate) {
+                    osd = (beijingAxis ? QStringLiteral("北京时间 ")
+                                       : QStringLiteral("墙钟 "))
+                          + QDateTime::fromMSecsSinceEpoch(qint64(wall))
+                                .toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+                } else {
+                    osd = QStringLiteral("未校时 · 相对墙钟 +%1s")
+                              .arg(qMax<qint64>(0, qint64(wall) - p.plan.aMs) / 1000);
+                }
                 if (!p.caseLabel.isEmpty())
                     osd += QStringLiteral(" · 案件 %1").arg(p.caseLabel);
                 QFont f = painter.font();
@@ -1905,10 +2145,10 @@ void SegmentExportEngine::runCompose()
                         QString timeStr;
                         if (calLane >= 0) {
                             const SyncLaneData &cl = seg.lanes[calLane];
-                            const qint64 bj = cl.cal.beijingMsOf(
-                                syncStreamOf(cl, qint64(wall)));
-                            timeStr = QDateTime::fromMSecsSinceEpoch(bj).toString(
-                                          QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+                            // v1.19.4：基准路已校时 →「北京时间 …」；只对钟点未对日期
+                            // 则降级为「监控时间 h:mm:ss」（不硬贴 1970 日期）
+                            timeStr = osdTimeLabel(cl.cal,
+                                                   syncStreamOf(cl, qint64(wall)));
                         } else {
                             timeStr = QStringLiteral("未校时 · 墙钟 %1s")
                                           .arg(qint64(wall) / 1000);
@@ -2096,47 +2336,53 @@ void SegmentExportEngine::runCompose()
                     QRect leftRect;
                     magDrawn = drawMagnifierSplit(painter, segVideoRect, curFrame,
                                                   p.magnifierSrcRect, p.magnifierRotation,
-                                                  p.magnifierZoom, p.magnifierLut, &leftRect);
+                                                  p.magnifierZoom, p.magnifierLut,
+                                                  &leftRect,
+                                                  (seg.burnRoi && overlay.loaded)
+                                                      ? &overlay.roi : nullptr);
                     if (magDrawn)
                         videoDisp = leftRect;
                 }
                 if (!magDrawn)
                     painter.drawImage(vx, vy, scaled);
                 // P2：ROI 烧录（源像素坐标→实际显示矩形映射）
+                // v1.19.4：左半画框；亮度数值走底部读数行；放大镜右半由
+                // drawMagnifierSplit 一并绘制
                 if (seg.burnRoi && overlay.loaded)
-                    drawRoiOverlay(painter, videoDisp, curFrame.size(), overlay);
+                    drawRoiOverlay(painter, videoDisp, curFrame.size(), overlay.roi);
                 // P2.7：标注轨（聚光灯/箭头/字幕，源域时刻驱动）
                 if (!seg.annos.isEmpty())
                     drawAnnotations(painter, videoDisp, curFrame, seg.annos, qint64(target));
 
                 if (p.burnOsd) {
-                    QString timeStr;
-                    if (cal.isValid()) {
-                        const qint64 wall = cal.beijingMsOf(qint64(target));
-                        timeStr = QDateTime::fromMSecsSinceEpoch(wall).toString(
-                                      QStringLiteral("yyyy-MM-dd HH:mm:ss"));
-                    } else {
-                        const qint64 t = qint64(target);
-                        timeStr = QStringLiteral("%1:%2:%3")
-                                      .arg(t / 3600000, 2, 10, QLatin1Char('0'))
-                                      .arg(t / 60000 % 60, 2, 10, QLatin1Char('0'))
-                                      .arg(t / 1000 % 60, 2, 10, QLatin1Char('0'));
+                    // v1.19.4（用户）：时刻标明口径（北京时间/监控时间/流内时间）
+                    const QString timeStr = osdTimeLabel(cal, qint64(target));
+                    // v1.19.5（用户）：ROI 读数分段着色（与画面 ROI 框同色）
+                    QVector<QPair<QString, QColor>> osdRuns;
+                    osdRuns.append(qMakePair(QStringLiteral("%1x · %2")
+                                                 .arg(seg.rate, 0, 'g', 3).arg(timeStr),
+                                             QColor(Theme::Accent)));
+                    if (seg.burnRoi && overlay.loaded && overlay.roi.hasLum()) {
+                        const auto roiRuns = roiReadoutRuns(overlay.roi, qint64(target));
+                        if (!roiRuns.isEmpty()) {
+                            osdRuns.append(qMakePair(QStringLiteral(" · "),
+                                                     QColor(Theme::Accent)));
+                            for (int i = 0; i < roiRuns.size(); ++i) {
+                                if (i > 0)
+                                    osdRuns.append(qMakePair(QStringLiteral("  "),
+                                                             QColor(Theme::Accent)));
+                                osdRuns.append(roiRuns[i]);
+                            }
+                        }
                     }
-                    QString osd = QStringLiteral("%1x · %2")
-                                      .arg(seg.rate, 0, 'g', 3).arg(timeStr);
                     if (!p.caseLabel.isEmpty())
-                        osd += QStringLiteral(" · 案件 %1").arg(p.caseLabel);
-                    QFont f = painter.font();
-                    f.setPixelSize(22);
-                    f.setBold(true);
-                    painter.setFont(f);
-                    const QRect osdRect(segVideoRect.left() + 12, segVideoRect.bottom() - 40,
+                        osdRuns.append(qMakePair(QStringLiteral(" · 案件 %1")
+                                                     .arg(p.caseLabel),
+                                                 QColor(Theme::Accent)));
+                    const QRect osdRect(segVideoRect.left() + 12,
+                                        segVideoRect.bottom() - 40,
                                         segVideoRect.width() - 24, 32);
-                    painter.setPen(Qt::NoPen);
-                    painter.setBrush(QColor(0, 0, 0, 140));
-                    painter.drawRoundedRect(osdRect.adjusted(-6, -2, 6, 2), 6, 6);
-                    painter.setPen(QColor(Theme::Accent));
-                    painter.drawText(osdRect, Qt::AlignVCenter | Qt::AlignLeft, osd);
+                    drawOsdRuns(painter, osdRect, osdRuns);
                 }
             // 演示片角标已按用户拍板取消（2026-09-24：“不喜欢这句话，文字删掉”）——
             // 不再在画面上烧「分析演示材料 · 非原始证据」；证据口径由「证据原始片段」

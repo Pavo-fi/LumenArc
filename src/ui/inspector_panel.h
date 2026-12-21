@@ -8,6 +8,8 @@
  */
 #pragma once
 
+#include <QLabel>
+
 #include <QWidget>
 #include <QList>
 #include <QString>
@@ -53,6 +55,12 @@ public:
 signals:
     void magnifierToggled(bool on);
 
+public:
+    /// 自检用：名称标签当前高度（验证折行是否真的生效）
+    int sourceNameHeightForTest() const { return m_name ? m_name->height() : 0; }
+    /// 自检用：名称标签的行距（1 行高）
+    int sourceNameLineSpacingForTest() const { return m_name ? m_name->fontMetrics().lineSpacing() : 0; }
+
 protected:
     /// 名称行随宽度重算省略（v1.19.3）
     bool eventFilter(QObject *watched, QEvent *event) override;
@@ -67,8 +75,8 @@ private:
                       QLabel **valOut = nullptr);
 
     QLabel *m_name = nullptr;
-    QString m_sourceNameFull;      ///< 名称原文（省略显示用）
-    void updateSourceNameElide();  ///< 按控件宽度做中间省略
+    QString m_sourceNameFull;      ///< 名称原文（折行显示用）
+    void updateSourceNameElide();  ///< 按控件宽度折行（分隔符处插入零宽空格）
     QLabel *m_size = nullptr;
     QLabel *m_fps = nullptr;
     QLabel *m_dur = nullptr;
